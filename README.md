@@ -84,7 +84,13 @@ make build-arm           # Apple Silicon
 make build-intel         # Intel
 make build               # both
 make version V=0.2.0     # package.json, tauri.conf.json, Cargo.toml, Cargo.lock
+make publish-arm         # build and upload to faynoSync, see Updates
+make publish-intel
+make publish             # both
 ```
+
+`DEBUG=1` builds a debug bundle instead (`target/<target>/debug/`); `ENV_FILE=<path>` sources
+another file instead of `.env`.
 
 Output: `src-tauri/target/<target>/release/bundle/{macos,dmg}/`. The Intel build needs
 `rustup target add x86_64-apple-darwin` once.
@@ -118,11 +124,70 @@ codesign --verify --deep --strict "<path>/Network Widget.app"
 spctl -a -vv "<path>/Network Widget.app"   # "accepted, source=Notarized Developer ID"
 ```
 
+## Updates
+
+Auto-updates and anonymous usage statistics come from [faynoSync](https://faynosync.com). The
+configuration is compiled in at build time from `.env` (see `.env.example`). Without
+`FAYNOSYNC_URL` the app makes no requests to faynoSync and shows no update UI.
+
+**In the app:**
+- checks 30 s after start, then every 6 h. Being offline is not an error; it retries on the next check;
+- downloads in the background, then the panel shows the version, the changelog and a
+  **Restart and update** button. Nothing is installed without that click;
+- a critical update also sends one notification per version;
+- "update available" and "update installed" go to the event log;
+- Settings in the dashboard: **Send anonymous usage statistics and error reports**, on by default.
+  It sends a random installation ID (UUIDv4, stored in the SQLite file) with the app version, platform, arch
+  and channel, nothing the app measures. When off, checks still run without the ID; the Mac is
+  then outside staged rollouts and only gets versions released to 100 %.
+
+**How a check works.** The first request asks the edge (`FAYNOSYNC_EDGE_URL`, if set), then the API,
+with the same fallback, rollout and telemetry rules as the faynoSync JS SDK. Only when that check
+reports an update does the Tauri updater query the `updater=tauri` endpoints (edge, then API)
+and download the `.app.tar.gz`. The bundle is installed only if its minisign signature matches the
+public key in `tauri.conf.json` and the version it was signed for.
+
+**With `FAYNOSYNC_TUF=true`** the bundle is downloaded as a TUF target instead, from the public
+storage the update URL points at (`<storage>/tuf_metadata/<account>/<app>/`), and then checked
+against the minisign signature as well. The first `1.root.json` is trusted on first use and stored
+in the app data directory (`tuf/<account>/<app>/`); later roots must chain from it. A TUF
+failure aborts the update: there is no fallback to a plain download.
+
+Release builds accept only `https://` faynoSync URLs; debug builds also accept `http://` for a
+local faynoSync.
+
+### Publishing
+
+```sh
+pnpm tauri signer generate -w ~/.tauri/netwidget.key   # once; keep the private key out of the repo
+```
+
+The public key goes to `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`. In `.env` set
+`TAURI_SIGNING_PRIVATE_KEY` (path or contents) and its password, the `FAYNOSYNC_*` variables, and
+`FAYNOSYNC_TOKEN` for [faynosync-cli](https://github.com/ku9nov/faynoSync-cli). Then:
+
+```sh
+make publish-arm CHANGELOG_FILE=notes.md   # CHANGELOG_FILE is optional
+```
+
+This builds with updater artifacts, then uploads `<name>.app.tar.gz` and the `.dmg` with
+`--updater tauri`, the bundle's signature, `--platform darwin` and `--arch aarch64` (Intel: `amd64`,
+since faynoSync arch names are alphanumeric only). The version comes from `tauri.conf.json`, the
+channel from `FAYNOSYNC_CHANNEL`. faynoSync stores the files as `<app>-<version>.<ext>`, so the
+space in `Network Widget.app.tar.gz` never reaches a URL or a TUF target name.
+
+With `FAYNOSYNC_TUF=true` the script then calls `POST /tuf/v1/artifacts/publish` and waits for the
+signing task. faynoSync API tokens are upload-only, so this step needs a user JWT with edit rights
+in `FAYNOSYNC_TOKEN`.
+
+Builds without `TAURI_SIGNING_PRIVATE_KEY` produce no updater artifacts and cannot be published.
+When `FAYNOSYNC_TOKEN` is set, `make build*` fails if the token is found in the built binary.
+
 ## Testing
 
 ```sh
 cd src-tauri
-cargo test                                   # detection, parsers, storage
+cargo test                                   # detection, parsers, storage, update client
 cargo test live_probe -- --ignored --nocapture   # 25 s against the real network
 ```
 

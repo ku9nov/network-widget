@@ -1,9 +1,12 @@
+mod fayno;
 mod lookup;
 mod monitor;
 mod stats;
 mod store;
 mod trace;
 mod tray;
+mod tuf;
+mod update;
 
 use monitor::{now_ms, Monitor, Notice, Sink, Snapshot};
 use serde::Serialize;
@@ -161,6 +164,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_positioner::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -169,6 +173,18 @@ pub fn run() {
             let store = store::Store::open(&dir.join("netwidget.db"))?;
             let mon = Arc::new(Monitor::new(store));
             app.manage(mon.clone());
+            let updates = match fayno::Config::from_build() {
+                None => None,
+                Some(Err(e)) => {
+                    eprintln!("update: disabled, invalid build configuration: {e}");
+                    None
+                }
+                Some(Ok(cfg)) => Some(Arc::new(update::Updates::new(app.handle().clone(), mon.clone(), cfg, dir.clone()))),
+            };
+            if let Some(u) = &updates {
+                tauri::async_runtime::spawn(u.clone().run());
+            }
+            app.manage(update::Service(updates));
             tray::create(app.handle())?;
             let sink: Arc<dyn Sink> = Arc::new(AppSink(app.handle().clone()));
             tauri::async_runtime::spawn(monitor::ping_loop(mon.clone(), sink.clone()));
@@ -210,7 +226,11 @@ pub fn run() {
             get_events,
             ioda,
             trace_now,
-            open_dashboard
+            open_dashboard,
+            update::get_update,
+            update::install_update,
+            update::get_settings,
+            update::set_telemetry
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

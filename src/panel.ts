@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, bits, clock, esc, hasSelectionIn, LEVEL_LABEL, lossClass, ms, pct, Role, Snapshot } from "./api";
 import { sparkline } from "./chart";
 import { bindAsnTooltips, bindHopTooltips, resetHopIndex, routeTable, targetTip } from "./routes";
+import { updateBox } from "./update";
 
 const SPARK = 120;
 const COLOR: Record<Role, string> = { gateway: "--series-1", isp: "--series-2", cloudflare: "--series-3", google: "--series-4" };
@@ -15,6 +16,7 @@ export async function panel(root: HTMLElement) {
       <section class="hero"></section>
       <section class="targets"></section>
       <section class="traffic"></section>
+      <section class="update" hidden></section>
       <section class="route-box">
         <div class="tabs">
           <button data-dest="cloudflare" class="on">to 1.1.1.1</button>
@@ -45,6 +47,7 @@ export async function panel(root: HTMLElement) {
   $("#dash").addEventListener("click", () => api.openDashboard());
   $("#trace").addEventListener("click", () => api.traceNow());
   bindHopTooltips($(".route-body"));
+  updateBox($(".update"));
   bindAsnTooltips($(".targets"), (role) => {
     const t = last?.targets.find((x) => x.role === role);
     return t && targetTip(t, last!.link_note);

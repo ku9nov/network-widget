@@ -197,12 +197,14 @@ h2 {
 /* panel */
 .panel {
   height: 100vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border);
 }
 .panel > * {
   padding: 10px 14px;
+  flex-shrink: 0;
 }
 .panel .status {
   padding-top: 12px;
@@ -271,7 +273,7 @@ h2 {
 }
 .route-box {
   flex: 1;
-  min-height: 0;
+  min-height: 120px;
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--border);
@@ -714,4 +716,66 @@ tr.weak td {
 }
 tr.weak .meter span {
   background: var(--axis);
+}
+
+/* updates */
+.panel .update:not([hidden]) {
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.update-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.update-crit {
+  font-size: 11px;
+  color: var(--bad-text);
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.update-log {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 56px;
+  overflow-y: auto;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--hover);
+  overflow: hidden;
+}
+.bar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 0.3s;
+}
+.update-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.toggle {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  cursor: pointer;
+}
+.toggle input {
+  margin-top: 2px;
+}
+.toggle .hint {
+  display: block;
+  font-size: 12px;
+  margin-top: 2px;
 }

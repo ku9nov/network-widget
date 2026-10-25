@@ -138,6 +138,21 @@ export interface Ioda {
   alerts: { time: number; source: string; level: string }[];
 }
 
+export interface UpdateView {
+  version: string;
+  changelog: string;
+  critical: boolean;
+  received: number;
+  total: number | null;
+  ready: boolean;
+  error: string | null;
+}
+
+export interface Settings {
+  updates: boolean;
+  telemetry: boolean;
+}
+
 export const api = {
   live: () => invoke<Live>("get_live"),
   history: (hours: number) => invoke<History>("get_history", { hours }),
@@ -147,6 +162,10 @@ export const api = {
   ioda: (asn: number) => invoke<Ioda>("ioda", { asn }),
   traceNow: () => invoke<void>("trace_now"),
   openDashboard: () => invoke<void>("open_dashboard"),
+  update: () => invoke<UpdateView | null>("get_update"),
+  installUpdate: () => invoke<void>("install_update"),
+  settings: () => invoke<Settings>("get_settings"),
+  setTelemetry: (on: boolean) => invoke<void>("set_telemetry", { on }),
 };
 
 export const LEVEL_LABEL: Record<Level, string> = {

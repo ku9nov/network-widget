@@ -4,6 +4,7 @@ import { api, bits, clock, esc, hasSelectionIn, LEVEL_LABEL, lossClass, ms, NetE
 import { Band, legend, makeChart, SeriesDef, setBands } from "./chart";
 import { neighboursCard, routeHistoryCard } from "./history";
 import { bindAsnTooltips, bindHopTooltips, resetHopIndex, routeTable, targetTip } from "./routes";
+import { settingsCard } from "./update";
 
 const LIVE_POINTS = 1800;
 const LOSS_WINDOW = 10;
@@ -51,9 +52,10 @@ export async function dashboard(root: HTMLElement) {
       <section class="card" id="history"></section>
       <section class="card" id="neighbours"></section>
       <section class="card">
-        <div class="card-head"><h2>Events</h2><span class="muted">status changes and route changes, kept 7 days</span></div>
+        <div class="card-head"><h2>Events</h2><span class="muted">status, route and update changes, kept 7 days</span></div>
         <ul class="events"></ul>
       </section>
+      <section class="card" id="settings" hidden></section>
     </div>`;
   const $ = <T extends HTMLElement>(s: string) => root.querySelector<T>(s)!;
   let range: Range = 0;
@@ -61,6 +63,7 @@ export async function dashboard(root: HTMLElement) {
   let last: Snapshot | null = null;
   const history = routeHistoryCard($("#history"));
   const neighbours = neighboursCard($("#neighbours"));
+  settingsCard($("#settings"));
 
   const timeFmt = (ts: number) => clock(ts, range !== 0);
   const latDefs: SeriesDef[] = ROLES.map((r) => ({ label: ROLE_LABEL[r], color: COLOR[r], fmt: ms }));

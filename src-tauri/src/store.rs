@@ -34,7 +34,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS events(ts INTEGER, level TEXT, kind TEXT, message TEXT);
              CREATE TABLE IF NOT EXISTS lookups(ip TEXT PRIMARY KEY, ts INTEGER, data TEXT);
              CREATE TABLE IF NOT EXISTS neighbours(ts INTEGER, asn INTEGER, source TEXT, data TEXT);
-             CREATE TABLE IF NOT EXISTS pauses(ts INTEGER, end_ts INTEGER);",
+             CREATE TABLE IF NOT EXISTS pauses(ts INTEGER, end_ts INTEGER);
+             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);",
         )?;
         if !c.prepare("SELECT 1 FROM pragma_table_info('routes') WHERE name = 'source'")?.exists([])? {
             c.execute_batch("ALTER TABLE routes ADD COLUMN source TEXT")?;
@@ -148,6 +149,39 @@ impl Store {
         self.with(|c| c.execute("INSERT OR REPLACE INTO lookups VALUES (?1,?2,?3)", params![ip, ts, data]));
     }
 
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.with(|c| c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()).flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) {
+        self.with(|c| match value {
+            Some(v) => c.execute("INSERT OR REPLACE INTO settings VALUES (?1,?2)", params![key, v]),
+            None => c.execute("DELETE FROM settings WHERE key = ?1", [key]),
+        });
+    }
+
+    pub fn telemetry(&self) -> bool {
+        self.setting("telemetry").as_deref() != Some("off")
+    }
+
+    pub fn set_telemetry(&self, on: bool) {
+        self.set_setting("telemetry", Some(if on { "on" } else { "off" }));
+    }
+
+    // Random UUIDv4, generated once. No hardware identifiers.
+    pub fn device_id(&self) -> String {
+        if let Some(id) = self.setting("device_id") {
+            return id;
+        }
+        let mut b: [u8; 16] = rand::random();
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let id = format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]);
+        self.set_setting("device_id", Some(&id));
+        id
+    }
+
     // Routes and neighbour snapshots are written only on change, so they are tiny and kept a year.
     pub fn prune(&self, now: i64) {
         const DAY: i64 = 24 * 3600 * 1000;
@@ -185,5 +219,24 @@ mod tests {
         assert_eq!(s.pauses(week), vec![(week + 1000, week + 5000)]);
         s.prune(2 * week + 2000);
         assert!(s.pauses(0).is_empty());
+    }
+
+    #[test]
+    fn settings_and_device_id() {
+        let s = Store::open(Path::new(":memory:")).unwrap();
+        assert!(s.telemetry());
+        s.set_telemetry(false);
+        assert!(!s.telemetry());
+        s.set_telemetry(true);
+        assert!(s.telemetry());
+        let id = s.device_id();
+        assert_eq!(id, s.device_id());
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+        assert!("89ab".contains(&id[19..20]));
+        s.set_setting("k", Some("v"));
+        assert_eq!(s.setting("k").as_deref(), Some("v"));
+        s.set_setting("k", None);
+        assert_eq!(s.setting("k"), None);
     }
 }
