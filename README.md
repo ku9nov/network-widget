@@ -79,13 +79,44 @@ SQLite at `~/Library/Application Support/dev.ku9n.netwidget/netwidget.db`:
 
 ```sh
 pnpm install
-pnpm tauri dev                  # development
-pnpm tauri build --bundles app  # src-tauri/target/release/bundle/macos/Network Widget.app
+pnpm tauri dev           # development
+make build-arm           # Apple Silicon
+make build-intel         # Intel
+make build               # both
+make version V=0.2.0     # package.json, tauri.conf.json, Cargo.toml, Cargo.lock
 ```
+
+Output: `src-tauri/target/<target>/release/bundle/{macos,dmg}/`. The Intel build needs
+`rustup target add x86_64-apple-darwin` once.
 
 macOS asks for **Local Network** access on first run; without it router pings are dropped.
 Ad-hoc signed builds lose this permission on every rebuild. Re-enable it in System Settings →
 Privacy & Security → Local Network.
+
+### Signing and notarization
+
+Without any variables set, the build is ad-hoc signed and runs only on the machine that built it.
+To distribute it, sign with a Developer ID certificate from the login keychain and notarize.
+`make build*` sources `.env` when it exists:
+
+```sh
+cp .env.example .env   # then uncomment and fill in the variables
+```
+
+`APPLE_PASSWORD` is an app-specific password (account.apple.com → Sign-In and Security), not
+the Apple ID password.
+
+- `APPLE_SIGNING_IDENTITY` alone signs with the hardened runtime and skips notarization.
+  Gatekeeper rejects such a build on other Macs.
+- With all four variables set, the `.app` and the `.dmg` are notarized and stapled.
+- Each `--target` is notarized separately.
+
+`security find-identity -v -p codesigning` lists the available identities. To check a build:
+
+```sh
+codesign --verify --deep --strict "<path>/Network Widget.app"
+spctl -a -vv "<path>/Network Widget.app"   # "accepted, source=Notarized Developer ID"
+```
 
 ## Testing
 
