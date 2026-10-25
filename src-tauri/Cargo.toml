@@ -1,0 +1,26 @@
+[package]
+name = "netwidget"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "netwidget_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "2"
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+surge-ping = "0.8"
+netdev = "0.36"
+sysinfo = { version = "0.37", default-features = false, features = ["network"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rand = "0.9"
+tauri-plugin-clipboard-manager = "2"
