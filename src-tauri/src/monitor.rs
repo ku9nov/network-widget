@@ -1,4 +1,5 @@
 use crate::lookup::{scope_of, HopInfo, Lookup, Neighbour};
+use crate::report;
 use crate::stats::{effective_loss, percentile, Sample, Series, WindowStats};
 use crate::store::{Event, Store};
 use crate::trace::{self, TraceHop};
@@ -20,6 +21,7 @@ const WEAK_LINK: u32 = 5;
 const LOSS_PCT: f64 = 5.0;
 // Wi-Fi alone (AWDL on a Mac) produces short bursts of 5-10 % loss; notify only above this.
 const LOSS_ALERT_PCT: f64 = 15.0;
+const ICMP_UNAVAILABLE_AFTER_MS: i64 = 5 * 60_000;
 
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -661,11 +663,12 @@ pub struct Monitor {
     pub store: Store,
     pub lookup: Lookup,
     pub trace_now: Notify,
+    pub back_online: Notify,
 }
 
 impl Monitor {
     pub fn new(store: Store) -> Self {
-        Self { state: Mutex::new(State::new(now_ms())), store, lookup: Lookup::new(), trace_now: Notify::new() }
+        Self { state: Mutex::new(State::new(now_ms())), store, lookup: Lookup::new(), trace_now: Notify::new(), back_online: Notify::new() }
     }
 
     pub fn log(&self, e: &Event) {
@@ -691,6 +694,8 @@ pub async fn ping_loop(mon: Arc<Monitor>, sink: Arc<dyn Sink>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_tick = now_ms();
     let mut tick: u64 = 0;
+    let mut icmp_failed: Option<(i64, String)> = None;
+    let mut icmp_reported = false;
     loop {
         interval.tick().await;
         let now = now_ms();
@@ -699,9 +704,13 @@ pub async fn ping_loop(mon: Arc<Monitor>, sink: Arc<dyn Sink>) {
             if l != link {
                 pingers.clear();
                 client = l.as_ref().and_then(|l| match Client::new(&ping_config(l)) {
-                    Ok(c) => Some(c),
+                    Ok(c) => {
+                        icmp_failed = None;
+                        Some(c)
+                    }
                     Err(e) => {
                         eprintln!("icmp socket on {}: {e}", l.iface);
+                        icmp_failed.get_or_insert((now, e.to_string()));
                         None
                     }
                 });
@@ -712,6 +721,13 @@ pub async fn ping_loop(mon: Arc<Monitor>, sink: Arc<dyn Sink>) {
                 st.wireless = l.as_ref().is_some_and(|l| l.wireless);
                 link = l;
                 mon.trace_now.notify_one();
+            }
+        }
+        // A socket is only retried on a link change, so a failure that outlives this hold is persistent.
+        if let Some((since, err)) = &icmp_failed {
+            if !icmp_reported && now - since >= ICMP_UNAVAILABLE_AFTER_MS {
+                icmp_reported = true;
+                report::record(report::Kind::StartupFailure, "icmp_unavailable", Some(serde_json::json!({ "error": err })));
             }
         }
         if tick > 0 && now - last_tick > 5_000 {
@@ -752,8 +768,9 @@ pub async fn ping_loop(mon: Arc<Monitor>, sink: Arc<dyn Sink>) {
         let iface = mon.state.lock().unwrap().iface.clone();
         let (rx, tx) = iface.and_then(|n| networks.get(&n).map(|d| (d.received(), d.transmitted()))).unwrap_or((0, 0));
 
-        let (status, rolled, snap) = {
+        let (status, back_online, rolled, snap) = {
             let mut st = mon.state.lock().unwrap();
+            let was_down = matches!(st.level, Level::Outage | Level::Offline);
             if offline {
                 st.record_offline(now);
             } else {
@@ -761,9 +778,13 @@ pub async fn ping_loop(mon: Arc<Monitor>, sink: Arc<dyn Sink>) {
             }
             st.record_traffic(now, rx, tx, elapsed);
             let status = st.step_status(now);
+            let back_online = was_down && status.is_some() && !matches!(st.level, Level::Outage | Level::Offline);
             let rolled = st.minute_rollover(now, &mon.store);
-            (status, rolled, st.snapshot(now, &mon.lookup))
+            (status, back_online, rolled, st.snapshot(now, &mon.lookup))
         };
+        if back_online {
+            mon.back_online.notify_one();
+        }
         if let Some((ev, notice)) = status {
             mon.log(&ev);
             mon.trace_now.notify_one();

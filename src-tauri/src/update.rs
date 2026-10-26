@@ -1,10 +1,12 @@
 use crate::fayno::{self, CheckOptions};
 use crate::monitor::{now_ms, Monitor};
+use crate::report::{self, Kind};
 use crate::store::Event;
 use crate::tuf;
 use serde::Serialize;
+use serde_json::json;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
@@ -14,12 +16,12 @@ use tokio::sync::watch;
 
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
-const PLATFORM: &str = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
+pub const PLATFORM: &str = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
 // The updater plugin's {{arch}} (aarch64, x86_64), except that faynoSync only accepts
 // alphanumeric arch names, so x86_64 is published and checked as amd64.
-const ARCH: &str = if cfg!(target_arch = "x86_64") { "amd64" } else { std::env::consts::ARCH };
+pub const ARCH: &str = if cfg!(target_arch = "x86_64") { "amd64" } else { std::env::consts::ARCH };
 
-// Stable, machine-readable failure reasons; a follow-up turns them into faynoSync reports.
+// Stable, machine-readable failure reasons, sent as faynoSync report reasons.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
@@ -52,6 +54,51 @@ impl Failure {
             Self::InstallFailed => "install_failed",
         }
     }
+
+    // Only failures that point at a broken or tampered release; connectivity never is one.
+    fn reported(self) -> bool {
+        matches!(
+            self,
+            Self::ArtifactMissing
+                | Self::SignatureVerificationFailed
+                | Self::TufExpired
+                | Self::TufRollback
+                | Self::TufSignatureInvalid
+                | Self::TufTargetMismatch
+                | Self::TufMetadataInvalid
+        )
+    }
+}
+
+// The updater replaces the bundle in place, which cannot work from a mounted DMG or a translocated copy.
+fn install_blocker(bundle: &Path) -> Option<&'static str> {
+    if bundle.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return Some("app_translocated");
+    }
+    let probe = bundle.parent()?.join(format!(".netwidget-write-test-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            None
+        }
+        Err(e) => io_reason(&e).filter(|r| *r == "read_only_volume"),
+    }
+}
+
+fn io_reason(e: &std::io::Error) -> Option<&'static str> {
+    const EROFS: i32 = 30;
+    if e.raw_os_error() == Some(EROFS) {
+        Some("read_only_volume")
+    } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+        Some("access_denied")
+    } else {
+        None
+    }
+}
+
+fn running_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
 }
 
 #[derive(Debug)]
@@ -86,6 +133,7 @@ pub struct View {
     total: Option<u64>,
     ready: bool,
     error: Option<String>,
+    blocked: bool,
 }
 
 pub struct Updates {
@@ -129,6 +177,9 @@ impl Updates {
 
     fn fail(&self, f: Failure, detail: &str) {
         eprintln!("update: {}: {detail}", f.reason());
+        if f.reported() {
+            report::record(Kind::UpdateFailure, f.reason(), Some(json!({ "error": detail })));
+        }
         self.set_view(|v| v.error = Some(f.reason().into()));
     }
 
@@ -175,8 +226,23 @@ impl Updates {
         let Some(update) = self.native_check(&opts).await? else { return Ok(()) };
         self.announce(&update.version, gate.critical);
         let changelog = if gate.changelog.is_empty() { update.body.clone().unwrap_or_default() } else { gate.changelog.clone() };
-        *self.view.lock().unwrap() =
-            Some(View { version: update.version.clone(), changelog, critical: gate.critical, ..Default::default() });
+        let blocker = running_bundle().as_deref().and_then(install_blocker);
+        *self.view.lock().unwrap() = Some(View {
+            version: update.version.clone(),
+            changelog,
+            critical: gate.critical,
+            blocked: blocker.is_some(),
+            ..Default::default()
+        });
+        if let Some(reason) = blocker {
+            eprintln!("update: {} available, but {reason}: not downloading", update.version);
+            let _ = self.app.emit("update", &*self.view.lock().unwrap());
+            if store.setting("install_blocked").as_deref() != Some(reason) {
+                store.set_setting("install_blocked", Some(reason));
+                report::record(Kind::InstallFailure, reason, None);
+            }
+            return Ok(());
+        }
 
         let mut last_emit = 0;
         let mut progress = |received: u64, total: Option<u64>| {
@@ -264,13 +330,22 @@ impl Updates {
         store.set_setting("pending_install", Some(&update.version));
         if let Err(e) = update.install(&bytes) {
             store.set_setting("pending_install", None);
+            let cause = match &e {
+                tauri_plugin_updater::Error::Io(io) => io_reason(io),
+                tauri_plugin_updater::Error::AuthenticationFailed => Some("access_denied"),
+                _ => None,
+            };
             let (f, detail) = match plugin_error(e, Failure::InstallFailed) {
                 UpdateError::Failed(f, d) => (f, d),
                 UpdateError::Offline(d) => (Failure::InstallFailed, d),
             };
+            if f == Failure::InstallFailed {
+                report::record(Kind::InstallFailure, cause.unwrap_or(f.reason()), Some(json!({ "error": detail })));
+            }
             self.fail(f, &detail);
             return Err(f.reason().into());
         }
+        report::clean_exit();
         self.app.restart()
     }
 }
@@ -281,6 +356,8 @@ pub struct Service(pub Option<Arc<Updates>>);
 pub struct Settings {
     updates: bool,
     telemetry: bool,
+    reports: bool,
+    pending_reports: usize,
 }
 
 #[tauri::command]
@@ -295,12 +372,18 @@ pub fn install_update(svc: State<Service>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_settings(svc: State<Service>, mon: State<Arc<Monitor>>) -> Settings {
-    Settings { updates: svc.0.is_some(), telemetry: mon.store.telemetry() }
+    Settings {
+        updates: svc.0.is_some(),
+        telemetry: mon.store.telemetry(),
+        reports: report::enabled(),
+        pending_reports: report::pending(),
+    }
 }
 
 #[tauri::command]
 pub fn set_telemetry(svc: State<Service>, mon: State<Arc<Monitor>>, on: bool) {
     mon.store.set_telemetry(on);
+    report::set_consent(on);
     if let (false, Some(u)) = (on, &svc.0) {
         // A check already in flight must not send the device id once the user said no.
         u.abort.send_replace(true);
@@ -328,6 +411,22 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(f).unwrap(), f.reason());
         }
+    }
+
+    #[test]
+    fn install_blockers() {
+        let translocated = Path::new("/private/var/folders/x/AppTranslocation/ABC/d/Network Widget.app");
+        assert_eq!(install_blocker(translocated), Some("app_translocated"));
+        let dir = std::env::temp_dir().join(format!("netwidget-blocker-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Network Widget.app")).unwrap();
+        assert_eq!(install_blocker(&dir.join("Network Widget.app")), None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "probe file removed");
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(io_reason(&std::io::Error::from_raw_os_error(30)), Some("read_only_volume"));
+        assert_eq!(io_reason(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)), Some("access_denied"));
+        assert_eq!(io_reason(&std::io::Error::from(std::io::ErrorKind::NotFound)), None);
+        assert!(!Failure::CheckFailed.reported() && !Failure::DownloadFailed.reported() && !Failure::TufFetchFailed.reported());
+        assert!(Failure::SignatureVerificationFailed.reported() && Failure::TufTargetMismatch.reported());
     }
 
     #[test]

@@ -33,9 +33,11 @@ export async function updateBox(el: HTMLElement) {
     $(".update-log").hidden = !u.changelog;
     const pct = u.ready ? 100 : u.total ? Math.min(100, (100 * u.received) / u.total) : 0;
     $<HTMLElement>(".bar i").style.width = `${pct}%`;
-    $(".bar").hidden = !!u.error;
-    button.hidden = !u.ready || !!u.error;
-    $(".update-state").textContent = u.error
+    $(".bar").hidden = !!u.error || u.blocked;
+    button.hidden = !u.ready || !!u.error || u.blocked;
+    $(".update-state").textContent = u.blocked
+      ? "Move Network Widget to Applications to enable updates"
+      : u.error
       ? `Update failed: ${u.error}. Nothing was installed.`
       : u.ready
         ? "Downloaded and verified."
@@ -56,11 +58,30 @@ export async function settingsCard(el: HTMLElement) {
       <input type="checkbox" id="telemetry" />
       <span>Send anonymous usage statistics and error reports
         <span class="muted hint">A random ID for this installation, the app version, platform and update channel.
+        ${s.reports ? "Crash and update failure reports add a stack trace with your home folder, addresses and host names removed." : ""}
         Nothing this app measures about your network is ever sent. When off, update checks still run, but this
         Mac is left out of staged rollouts and only gets updates released to everyone.</span>
+        <span class="muted hint" id="pending-reports" hidden></span>
       </span>
     </label>`;
   const box = el.querySelector<HTMLInputElement>("#telemetry")!;
+  const pending = el.querySelector<HTMLElement>("#pending-reports")!;
+  const showPending = (n: number) => {
+    pending.hidden = n === 0;
+    pending.textContent = `${n} ${n === 1 ? "report" : "reports"} pending`;
+  };
   box.checked = s.telemetry;
-  box.addEventListener("change", () => api.setTelemetry(box.checked));
+  showPending(s.pending_reports);
+  box.addEventListener("change", async () => {
+    await api.setTelemetry(box.checked);
+    showPending((await api.settings()).pending_reports);
+  });
+  if (!s.reports) return;
+  // Queued and sent reports are logged as events, so a new events revision is when the count can change.
+  let rev = -1;
+  await listen<{ events_rev: number }>("snapshot", async (e) => {
+    if (e.payload.events_rev === rev) return;
+    rev = e.payload.events_rev;
+    showPending((await api.settings()).pending_reports);
+  });
 }

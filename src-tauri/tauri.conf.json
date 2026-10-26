@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "panel",
+        "create": false,
         "title": "Network Widget",
         "width": 380,
         "height": 600,
@@ -24,6 +25,7 @@
       },
       {
         "label": "main",
+        "create": false,
         "title": "Network monitor",
         "width": 1180,
         "height": 820,

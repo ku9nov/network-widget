@@ -19,6 +19,7 @@ pub struct Config {
     pub app: String,
     pub channel: String,
     pub tuf: bool,
+    pub report_key: Option<String>,
 }
 
 impl Config {
@@ -33,7 +34,8 @@ impl Config {
             option_env!("FAYNOSYNC_CHANNEL").unwrap_or(""),
             option_env!("FAYNOSYNC_TUF") == Some("true"),
             !cfg!(debug_assertions),
-        ))
+        )
+        .map(|c| Config { report_key: option_env!("FAYNOSYNC_REPORT_KEY").filter(|k| !k.is_empty()).map(Into::into), ..c }))
     }
 
     pub fn parse(
@@ -56,6 +58,7 @@ impl Config {
             app: app.into(),
             channel: channel.into(),
             tuf,
+            report_key: None,
         })
     }
 }
@@ -317,6 +320,10 @@ pub fn check_url(base: &Url, cfg: &Config, o: &CheckOptions, updater: &str) -> U
     )
 }
 
+pub fn report_url(cfg: &Config) -> Url {
+    join_path(&cfg.base, "reports/ingest")
+}
+
 pub fn beacon_url(cfg: &Config, o: &CheckOptions, is_latest: bool) -> Url {
     with_query(
         join_path(&cfg.base, "telemetry/beacon"),
@@ -497,6 +504,8 @@ mod tests {
         assert_eq!(b.query(), Some("app_name=test&version=0.0.0.5&channel=nightly&platform=darwin&arch=arm64&owner=admin&is_latest=false"));
         let root = cfg("https://api.example/", None);
         assert_eq!(check_url(&root.base, &root, &opts(None), "tauri").path(), "/checkVersion");
+        assert_eq!(report_url(&c).as_str(), "https://api.example/v1/reports/ingest");
+        assert_eq!(report_url(&root).as_str(), "https://api.example/reports/ingest");
     }
 
     #[test]

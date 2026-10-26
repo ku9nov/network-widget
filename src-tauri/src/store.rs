@@ -173,13 +173,19 @@ impl Store {
         if let Some(id) = self.setting("device_id") {
             return id;
         }
-        let mut b: [u8; 16] = rand::random();
-        b[6] = (b[6] & 0x0f) | 0x40;
-        b[8] = (b[8] & 0x3f) | 0x80;
-        let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let id = format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]);
+        let id = uuid_v4();
         self.set_setting("device_id", Some(&id));
         id
+    }
+
+    // Lookup and neighbour JSON: the ISP, AS and IX names this app has learned about the user's network.
+    pub fn network_blobs(&self) -> Vec<String> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT data FROM lookups UNION ALL SELECT data FROM neighbours")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
     }
 
     // Routes and neighbour snapshots are written only on change, so they are tiny and kept a year.
@@ -192,6 +198,14 @@ impl Store {
             Ok(())
         });
     }
+}
+
+pub fn uuid_v4() -> String {
+    let mut b: [u8; 16] = rand::random();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
 #[cfg(test)]

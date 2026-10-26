@@ -1,6 +1,7 @@
 mod fayno;
 mod lookup;
 mod monitor;
+mod report;
 mod stats;
 mod store;
 mod trace;
@@ -11,7 +12,7 @@ mod update;
 use monitor::{now_ms, Monitor, Notice, Sink, Snapshot};
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
 type Mon<'a> = State<'a, Arc<Monitor>>;
@@ -170,22 +171,41 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let store = store::Store::open(&dir.join("netwidget.db"))?;
-            let mon = Arc::new(Monitor::new(store));
-            app.manage(mon.clone());
-            let updates = match fayno::Config::from_build() {
+            let cfg = match fayno::Config::from_build() {
                 None => None,
                 Some(Err(e)) => {
                     eprintln!("update: disabled, invalid build configuration: {e}");
                     None
                 }
-                Some(Ok(cfg)) => Some(Arc::new(update::Updates::new(app.handle().clone(), mon.clone(), cfg, dir.clone()))),
+                Some(Ok(cfg)) => Some(cfg),
             };
+            report::init(&dir, &app.package_info().version.to_string(), cfg.as_ref());
+            for w in app.config().app.windows.clone() {
+                if let Err(e) = WebviewWindowBuilder::from_config(app.handle(), &w).and_then(|b| b.build()) {
+                    report::fatal("window_create_failed", &e);
+                    return Err(e.into());
+                }
+            }
+            let store = match store::Store::open(&dir.join("netwidget.db")) {
+                Ok(s) => s,
+                Err(e) => {
+                    report::fatal("db_open_failed", &e);
+                    return Err(e.into());
+                }
+            };
+            report::set_consent(store.telemetry());
+            let mon = Arc::new(Monitor::new(store));
+            app.manage(mon.clone());
+            let updates = cfg.map(|cfg| Arc::new(update::Updates::new(app.handle().clone(), mon.clone(), cfg, dir.clone())));
             if let Some(u) = &updates {
                 tauri::async_runtime::spawn(u.clone().run());
             }
             app.manage(update::Service(updates));
-            tray::create(app.handle())?;
+            if let Err(e) = tray::create(app.handle()) {
+                report::fatal("tray_init_failed", &e);
+                return Err(e.into());
+            }
+            report::attach(mon.clone());
             let sink: Arc<dyn Sink> = Arc::new(AppSink(app.handle().clone()));
             tauri::async_runtime::spawn(monitor::ping_loop(mon.clone(), sink.clone()));
             tauri::async_runtime::spawn(monitor::trace_loop(mon, sink));
@@ -202,6 +222,37 @@ pub fn run() {
                     if let Ok(js) = std::env::var("NETWIDGET_EVAL") {
                         w.eval(format!("setTimeout(() => {{ {js} }}, 45000)"))?;
                     }
+                }
+            }
+            #[cfg(debug_assertions)]
+            match std::env::var("NETWIDGET_TEST_PANIC").as_deref() {
+                Ok("1") => {
+                    tauri::async_runtime::spawn(async { panic!("NETWIDGET_TEST_PANIC in a tokio task") });
+                }
+                Ok("main") => {
+                    let h = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        let _ = h.run_on_main_thread(|| panic!("NETWIDGET_TEST_PANIC on the main thread"));
+                    });
+                }
+                _ => {}
+            }
+            #[cfg(debug_assertions)]
+            if let Ok(kind) = std::env::var("NETWIDGET_TEST_REPORT") {
+                match report::Kind::parse(&kind) {
+                    Some(k) => report::record(
+                        k,
+                        "netwidget_test_report",
+                        Some(serde_json::json!({
+                            "message": "NETWIDGET_TEST_REPORT",
+                            "probe": format!(
+                                "{}/Library gw 192.168.1.1 hop 2001:db8::1 AS15169 router.example.net",
+                                std::env::var("HOME").unwrap_or_default()
+                            ),
+                        })),
+                    ),
+                    None => eprintln!("NETWIDGET_TEST_REPORT: unknown event type {kind}"),
                 }
             }
             #[cfg(debug_assertions)]
@@ -232,6 +283,11 @@ pub fn run() {
             update::get_settings,
             update::set_telemetry
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, e| {
+            if let RunEvent::Exit = e {
+                report::clean_exit();
+            }
+        });
 }

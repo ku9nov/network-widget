@@ -146,11 +146,14 @@ export interface UpdateView {
   total: number | null;
   ready: boolean;
   error: string | null;
+  blocked: boolean;
 }
 
 export interface Settings {
   updates: boolean;
   telemetry: boolean;
+  reports: boolean;
+  pending_reports: number;
 }
 
 export const api = {

@@ -156,6 +156,31 @@ failure aborts the update: there is no fallback to a plain download.
 Release builds accept only `https://` faynoSync URLs; debug builds also accept `http://` for a
 local faynoSync.
 
+### Failure reports
+
+With `FAYNOSYNC_REPORT_KEY` set as well (the app's `rpk_…` report key; faynoSync needs
+`REPORTS_ENABLED=true` and a channel), the app sends
+[failure reports](https://faynosync.com/docs/api/reports/reports-introduction) under the same
+settings toggle. When the toggle is off, nothing is recorded and the queue is deleted.
+
+| Event | When | Reason |
+|---|---|---|
+| `crash` | a Rust panic, including one inside a background task that the app survives | `panic.<module>.<line>` |
+| `crash` | the previous run ended without a clean exit and without a panic, and the Mac has not rebooted since | `unclean_exit` |
+| `startup_failure` | the database, the tray icon or a window could not be created; the ICMP socket failed and stayed unavailable for 5 minutes | `db_open_failed`, `tray_init_failed`, `window_create_failed`, `icmp_unavailable` |
+| `update_failure` | the release is broken or was tampered with (signature, TUF metadata or target, missing artifact). Never connectivity | the update failure reason, e.g. `signature_verification_failed` |
+| `install_failure` | installing failed, or the app runs from a mounted DMG or a translocated copy; the panel then asks to move the app to Applications instead of offering the update | `read_only_volume`, `app_translocated`, `access_denied`, `install_failed` |
+
+There is no `rollback_failure`: the Tauri updater has no rollback.
+
+Reports are written to `reports/queue/` in the app data directory first; the panic hook only writes
+that file. The queue is sent at start, every 10 minutes and when the internet comes back. `202`, `4xx`
+and `429` remove an entry, `5xx` keeps it with backoff, a network error keeps it unchanged. The
+queue holds at most 50 entries for 7 days, and the same report is not sent twice within an hour.
+A report's optional details (panic message, location, thread, backtrace, app and macOS version,
+arch, uptime) are cleaned before sending: the home folder becomes `~`, and IP addresses, host
+names, AS numbers and the ISP and IX names the app has looked up are replaced.
+
 ### Publishing
 
 ```sh
@@ -202,7 +227,9 @@ sudo ./scripts/simulate.sh reset
 Debug builds also read these variables:
 - `NETWIDGET_SHOW=main|panel[#anchor]` opens a window;
 - `NETWIDGET_EVAL=<js>` runs JS in it after 45 s;
-- `NETWIDGET_TEST_NOTIFY=1` sends a test notification.
+- `NETWIDGET_TEST_NOTIFY=1` sends a test notification;
+- `NETWIDGET_TEST_PANIC=1` panics in a background task; `=main` panics on the main thread after 5 s;
+- `NETWIDGET_TEST_REPORT=<event.type>` queues a test report of that type, with details that the sanitiser has to clean.
 
 ## Platforms
 
