@@ -168,16 +168,6 @@ impl Store {
         self.set_setting("telemetry", Some(if on { "on" } else { "off" }));
     }
 
-    // Random UUIDv4, generated once. No hardware identifiers.
-    pub fn device_id(&self) -> String {
-        if let Some(id) = self.setting("device_id") {
-            return id;
-        }
-        let id = uuid_v4();
-        self.set_setting("device_id", Some(&id));
-        id
-    }
-
     // Lookup and neighbour JSON: the ISP, AS and IX names this app has learned about the user's network.
     pub fn network_blobs(&self) -> Vec<String> {
         self.with(|c| {
@@ -200,7 +190,26 @@ impl Store {
     }
 }
 
-pub fn uuid_v4() -> String {
+// Random UUIDv4, generated once. No hardware identifiers. It lives in a file next to the database so
+// that reports from before SQLite opens, or when it cannot, carry the same ID. Installs that kept it
+// in SQLite keep their ID.
+pub fn device_id(dir: &Path, store: Option<&Store>) -> String {
+    let path = dir.join("device-id");
+    if let Some(id) = std::fs::read_to_string(&path).ok().map(|s| s.trim().to_string()).filter(|s| is_uuid(s)) {
+        return id;
+    }
+    let id = store.and_then(|s| s.setting("device_id")).filter(|s| is_uuid(s)).unwrap_or_else(uuid_v4);
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &id)) {
+        eprintln!("store: {}: {e}", path.display());
+    }
+    id
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+fn uuid_v4() -> String {
     let mut b: [u8; 16] = rand::random();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
@@ -243,11 +252,24 @@ mod tests {
         assert!(!s.telemetry());
         s.set_telemetry(true);
         assert!(s.telemetry());
-        let id = s.device_id();
-        assert_eq!(id, s.device_id());
-        assert_eq!(id.len(), 36);
+
+        let dir = std::env::temp_dir().join(format!("netwidget-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = device_id(&dir, None);
+        assert!(is_uuid(&id));
         assert_eq!(&id[14..15], "4");
         assert!("89ab".contains(&id[19..20]));
+        assert_eq!(device_id(&dir, Some(&s)), id, "the file wins, also over SQLite");
+        assert_eq!(std::fs::read_to_string(dir.join("device-id")).unwrap(), id);
+
+        std::fs::remove_file(dir.join("device-id")).unwrap();
+        let old = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        s.set_setting("device_id", Some(old));
+        assert_eq!(device_id(&dir, Some(&s)), old, "migrated from SQLite");
+        assert_eq!(device_id(&dir, None), old);
+        std::fs::write(dir.join("device-id"), "garbage").unwrap();
+        assert_ne!(device_id(&dir, None), "garbage");
+        let _ = std::fs::remove_dir_all(dir);
         s.set_setting("k", Some("v"));
         assert_eq!(s.setting("k").as_deref(), Some("v"));
         s.set_setting("k", None);

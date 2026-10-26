@@ -137,7 +137,7 @@ configuration is compiled in at build time from `.env` (see `.env.example`). Wit
 - a critical update also sends one notification per version;
 - "update available" and "update installed" go to the event log;
 - Settings in the dashboard: **Send anonymous usage statistics and error reports**, on by default.
-  It sends a random installation ID (UUIDv4, stored in the SQLite file) with the app version, platform, arch
+  It sends a random installation ID (UUIDv4, generated once and kept in `device-id` in the app data directory) with the app version, platform, arch
   and channel, nothing the app measures. When off, checks still run without the ID; the Mac is
   then outside staged rollouts and only gets versions released to 100 %.
 

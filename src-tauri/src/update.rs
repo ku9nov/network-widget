@@ -141,19 +141,21 @@ pub struct Updates {
     mon: Arc<Monitor>,
     client: fayno::Client,
     tuf_dir: PathBuf,
+    device: String,
     view: Mutex<Option<View>>,
     pending: Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>,
     abort: watch::Sender<bool>,
 }
 
 impl Updates {
-    pub fn new(app: AppHandle, mon: Arc<Monitor>, cfg: fayno::Config, data_dir: PathBuf) -> Self {
+    pub fn new(app: AppHandle, mon: Arc<Monitor>, cfg: fayno::Config, data_dir: PathBuf, device: String) -> Self {
         let tuf_dir = data_dir.join("tuf").join(&cfg.owner).join(&cfg.app);
         Self {
             app,
             mon,
             client: fayno::Client::new(cfg),
             tuf_dir,
+            device,
             view: Mutex::default(),
             pending: Mutex::default(),
             abort: watch::channel(false).0,
@@ -208,7 +210,7 @@ impl Updates {
     async fn check(&self) -> Result<(), UpdateError> {
         let store = &self.mon.store;
         let version = self.app.package_info().version.to_string();
-        let device = store.telemetry().then(|| store.device_id());
+        let device = store.telemetry().then(|| self.device.clone());
         let opts = CheckOptions { version: &version, platform: PLATFORM, arch: ARCH, device_id: device.as_deref() };
         self.abort.send_replace(false);
         let gate = self.client.check(&opts, &mut self.abort.subscribe()).await.map_err(|e| {

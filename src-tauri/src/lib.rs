@@ -194,9 +194,12 @@ pub fn run() {
                 }
             };
             report::set_consent(store.telemetry());
+            let device = cfg.as_ref().map(|_| store::device_id(&dir, Some(&store)));
             let mon = Arc::new(Monitor::new(store));
             app.manage(mon.clone());
-            let updates = cfg.map(|cfg| Arc::new(update::Updates::new(app.handle().clone(), mon.clone(), cfg, dir.clone())));
+            let updates = cfg.zip(device.clone()).map(|(cfg, device)| {
+                Arc::new(update::Updates::new(app.handle().clone(), mon.clone(), cfg, dir.clone(), device))
+            });
             if let Some(u) = &updates {
                 tauri::async_runtime::spawn(u.clone().run());
             }
@@ -205,7 +208,9 @@ pub fn run() {
                 report::fatal("tray_init_failed", &e);
                 return Err(e.into());
             }
-            report::attach(mon.clone());
+            if let Some(device) = device {
+                report::attach(mon.clone(), device);
+            }
             let sink: Arc<dyn Sink> = Arc::new(AppSink(app.handle().clone()));
             tauri::async_runtime::spawn(monitor::ping_loop(mon.clone(), sink.clone()));
             tauri::async_runtime::spawn(monitor::trace_loop(mon, sink));

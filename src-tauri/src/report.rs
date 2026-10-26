@@ -355,7 +355,7 @@ impl Reporter {
     }
 
     fn device(&self) -> &str {
-        self.device.get_or_init(store::uuid_v4)
+        self.device.get_or_init(|| store::device_id(self.root.parent().unwrap_or(&self.root), None))
     }
 
     fn network_names(&self) -> Vec<String> {
@@ -705,9 +705,9 @@ pub fn fatal(reason: &str, err: &dyn std::fmt::Display) {
     clean_exit();
 }
 
-pub fn attach(mon: Arc<Monitor>) {
+pub fn attach(mon: Arc<Monitor>, device: String) {
     let Some(r) = REPORTER.get() else { return };
-    let _ = r.device.set(mon.store.device_id());
+    let _ = r.device.set(device);
     let _ = r.mon.set(mon.clone());
     tauri::async_runtime::spawn(async move {
         loop {
