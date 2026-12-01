@@ -273,6 +273,7 @@ impl Updates {
         };
         *self.pending.lock().unwrap() = Some((update, bytes));
         self.set_view(|v| v.ready = true);
+        crate::tray::set_update_ready(&self.app, true);
         Ok(())
     }
 
@@ -331,6 +332,7 @@ impl Updates {
         store.set_setting("pending_install", Some(&update.version));
         if let Err(e) = update.install(&bytes) {
             store.set_setting("pending_install", None);
+            crate::tray::set_update_ready(&self.app, false);
             let cause = match &e {
                 tauri_plugin_updater::Error::Io(io) => io_reason(io),
                 tauri_plugin_updater::Error::AuthenticationFailed => Some("access_denied"),
