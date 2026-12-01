@@ -1,4 +1,4 @@
-const COMPILED_IN: [&str; 7] = [
+const COMPILED_IN: [&str; 8] = [
     "FAYNOSYNC_URL",
     "FAYNOSYNC_EDGE_URL",
     "FAYNOSYNC_ACCOUNT",
@@ -6,6 +6,7 @@ const COMPILED_IN: [&str; 7] = [
     "FAYNOSYNC_CHANNEL",
     "FAYNOSYNC_TUF",
     "FAYNOSYNC_REPORT_KEY",
+    "FAYNOSYNC_DOWNLOAD_TOKEN",
 ];
 
 fn main() {
@@ -27,6 +28,12 @@ fn main() {
         let hex = key.strip_prefix("rpk_").unwrap_or("");
         if !key.is_empty() && !(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())) {
             panic!("FAYNOSYNC_REPORT_KEY must be rpk_ followed by 64 hex characters");
+        }
+    }
+    if let Ok(token) = std::env::var("FAYNOSYNC_DOWNLOAD_TOKEN") {
+        let hex = token.strip_prefix("fnd_").unwrap_or("");
+        if !token.is_empty() && !(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())) {
+            panic!("FAYNOSYNC_DOWNLOAD_TOKEN must be fnd_ followed by 64 hex characters");
         }
     }
     tauri_build::build()

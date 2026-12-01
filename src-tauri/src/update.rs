@@ -213,26 +213,24 @@ impl Updates {
         let device = store.telemetry().then(|| self.device.clone());
         let opts = CheckOptions { version: &version, platform: PLATFORM, arch: ARCH, device_id: device.as_deref() };
         self.abort.send_replace(false);
-        let gate = self.client.check(&opts, &mut self.abort.subscribe()).await.map_err(|e| {
-            if e.is_offline() {
-                UpdateError::Offline(e.to_string())
-            } else {
-                UpdateError::failed(Failure::CheckFailed, e)
-            }
-        })?;
-        eprintln!("update: checked {version} via {:?}, update available: {}", gate.source, gate.update_available);
-        if !gate.update_available {
+        let update = fayno::cancellable(&mut self.abort.subscribe(), self.native_check(&opts))
+            .await
+            .ok_or_else(|| UpdateError::Offline("aborted".into()))??;
+        eprintln!("update: checked {version}, update available: {}", update.is_some());
+        let Some(update) = update else { return Ok(()) };
+        if let Some(r) = fayno::rollout(&update.raw_json, opts.device_id).filter(|r| !r.eligible) {
+            eprintln!("update: {} is rolled out to {}%, this install (bucket {:?}) is outside it", update.version, r.percent, r.bucket);
             return Ok(());
         }
-
-        let Some(update) = self.native_check(&opts).await? else { return Ok(()) };
-        self.announce(&update.version, gate.critical);
-        let changelog = if gate.changelog.is_empty() { update.body.clone().unwrap_or_default() } else { gate.changelog.clone() };
+        // Not part of Tauri's schema: faynoSync adds it and the plugin keeps the whole response.
+        let critical = update.raw_json["critical"].as_bool().unwrap_or(false);
+        self.announce(&update.version, critical);
+        let changelog = update.body.clone().unwrap_or_default();
         let blocker = running_bundle().as_deref().and_then(install_blocker);
         *self.view.lock().unwrap() = Some(View {
             version: update.version.clone(),
             changelog,
-            critical: gate.critical,
+            critical,
             blocked: blocker.is_some(),
             ..Default::default()
         });
@@ -255,11 +253,8 @@ impl Updates {
         };
         let bytes = if self.client.config().tuf {
             // Never falls back to a plain download: a TUF failure aborts the update.
-            let url = gate
-                .package_url("app.tar.gz")
-                .ok_or_else(|| UpdateError::failed(Failure::ArtifactMissing, "no .app.tar.gz in the check response"))?;
             let cfg = self.client.config();
-            let target = tuf::locate(url, &cfg.owner, &cfg.app).map_err(|e| UpdateError::failed(Failure::ArtifactMissing, e))?;
+            let target = tuf::locate(update.download_url.as_str(), &cfg.owner, &cfg.app).map_err(|e| UpdateError::failed(Failure::ArtifactMissing, e))?;
             let bytes = tuf::download(self.client.http(), &self.tuf_dir, &target, &mut progress).await?;
             update.verify(&bytes).map_err(|e| plugin_error(e, Failure::SignatureVerificationFailed))?;
             bytes
@@ -281,8 +276,7 @@ impl Updates {
         Ok(())
     }
 
-    // Edge first, then the API; no device id here, the gate above already counted this check.
-    // The edge answers 200 {"status":"no_content"} where the API answers 204: the plugin cannot
+    // Edge first, then the API. The edge answers 200 {"status":"no_content"} where the API answers 204: the plugin cannot
     // parse it and moves on to the API, and if nothing parses the result is "no update".
     async fn native_check(&self, o: &CheckOptions<'_>) -> Result<Option<tauri_plugin_updater::Update>, UpdateError> {
         let cfg = self.client.config();
@@ -291,9 +285,14 @@ impl Updates {
             endpoints.push(fayno::edge_url(edge, cfg, o, "tauri"));
         }
         endpoints.push(fayno::check_url(&cfg.base, cfg, o, "tauri"));
-        let updater = self
-            .app
-            .updater_builder()
+        let mut builder = self.app.updater_builder();
+        if let Some(token) = &cfg.download_token {
+            builder = builder.header(fayno::DOWNLOAD_TOKEN_HEADER, token).map_err(|e| UpdateError::failed(Failure::CheckFailed, e))?;
+        }
+        if let Some(id) = o.device_id {
+            builder = builder.header("X-Device-ID", id).map_err(|e| UpdateError::failed(Failure::CheckFailed, e))?;
+        }
+        let updater = builder
             .endpoints(endpoints)
             .and_then(|b| b.timeout(Duration::from_secs(30)).build())
             .map_err(|e| UpdateError::failed(Failure::CheckFailed, e))?;

@@ -146,10 +146,12 @@ configuration is compiled in at build time from `.env` (see `.env.example`). Wit
   and channel, nothing the app measures. When off, checks still run without the ID; the Mac is
   then outside staged rollouts and only gets versions released to 100 %.
 
-**How a check works.** The first request asks the edge (`FAYNOSYNC_EDGE_URL`, if set), then the API,
-with the same fallback, rollout and telemetry rules as the faynoSync JS SDK. Only when that check
-reports an update does the Tauri updater query the `updater=tauri` endpoints (edge, then API)
-and download the `.app.tar.gz`. The bundle is installed only if its minisign signature matches the
+**How a check works.** One request: the Tauri updater asks `checkVersion?updater=tauri` on the edge
+(`FAYNOSYNC_EDGE_URL`, if set), then the API, with the installation ID in `X-Device-ID`. faynoSync
+answers 204 when there is nothing newer. Otherwise the app reads `rollout` and `critical` from the
+response (faynoSync adds them to the Tauri format; older servers send no `critical`, which means
+not critical), applies the staged rollout the same way as the faynoSync JS SDK, and downloads the
+`.app.tar.gz`. Checks answered by the edge are not counted: there is no telemetry beacon. The bundle is installed only if its minisign signature matches the
 public key in `tauri.conf.json` and the version it was signed for.
 
 **With `FAYNOSYNC_TUF=true`** the bundle is downloaded as a TUF target instead, from the public
@@ -160,6 +162,11 @@ failure aborts the update: there is no fallback to a plain download.
 
 Release builds accept only `https://` faynoSync URLs; debug builds also accept `http://` for a
 local faynoSync.
+
+**Private app in `strict` download mode.** Set `FAYNOSYNC_DOWNLOAD_TOKEN` to the channel's
+download token (`fnd_…`, faynoSync → download tokens). It is compiled in and sent as
+`X-Download-Token` on every check and on the bundle download, so anyone with the binary can
+extract it. Do not set `FAYNOSYNC_EDGE_URL`: faynoSync does not serve private apps through the edge.
 
 ### Failure reports
 

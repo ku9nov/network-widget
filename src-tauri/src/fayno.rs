@@ -1,15 +1,16 @@
-// Port of the faynoSync JS SDK check (faynosync-sdk-js 0.8.0, src/client.ts): edge-first lookup,
-// API fallback, telemetry beacon after an edge hit, and client-side staged rollout.
-use reqwest::{StatusCode, Url};
+// faynoSync configuration, URLs and the client-side staged rollout of the faynoSync JS SDK
+// (faynosync-sdk-js 0.8.0, src/client.ts). The check itself goes through the Tauri updater.
+use reqwest::Url;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fmt;
 use std::time::Duration;
 use tokio::sync::watch;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = concat!("netwidget/", env!("CARGO_PKG_VERSION"));
+// faynoSync private apps in strict download mode answer checks and downloads only with this header.
+pub const DOWNLOAD_TOKEN_HEADER: &str = "X-Download-Token";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -20,6 +21,7 @@ pub struct Config {
     pub channel: String,
     pub tuf: bool,
     pub report_key: Option<String>,
+    pub download_token: Option<String>,
 }
 
 impl Config {
@@ -35,7 +37,11 @@ impl Config {
             option_env!("FAYNOSYNC_TUF") == Some("true"),
             !cfg!(debug_assertions),
         )
-        .map(|c| Config { report_key: option_env!("FAYNOSYNC_REPORT_KEY").filter(|k| !k.is_empty()).map(Into::into), ..c }))
+        .map(|c| Config {
+            report_key: option_env!("FAYNOSYNC_REPORT_KEY").filter(|k| !k.is_empty()).map(Into::into),
+            download_token: option_env!("FAYNOSYNC_DOWNLOAD_TOKEN").filter(|k| !k.is_empty()).map(Into::into),
+            ..c
+        }))
     }
 
     pub fn parse(
@@ -59,6 +65,7 @@ impl Config {
             channel: channel.into(),
             tuf,
             report_key: None,
+            download_token: None,
         })
     }
 }
@@ -82,87 +89,12 @@ pub struct CheckOptions<'a> {
     pub device_id: Option<&'a str>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Source {
-    Edge,
-    Api,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Rollout {
     pub percent: f64,
     pub seed: String,
     pub bucket: Option<u8>,
     pub eligible: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct UpdateResponse {
-    pub update_available: bool,
-    pub update_url: String,
-    pub package_urls: Vec<(String, String)>,
-    pub changelog: String,
-    pub critical: bool,
-    pub is_intermediate_required: bool,
-    pub possible_rollback: bool,
-    pub source: Source,
-    pub rollout: Option<Rollout>,
-}
-
-impl UpdateResponse {
-    pub fn package_url(&self, package: &str) -> Option<&str> {
-        self.package_urls.iter().find(|(p, _)| p == package).map(|(_, u)| u.as_str())
-    }
-}
-
-#[derive(Debug)]
-pub enum EndpointError {
-    Transport { url: String, err: reqwest::Error },
-    Status { url: String, status: StatusCode },
-    Json { url: String, err: String },
-}
-
-impl EndpointError {
-    // Being offline is the normal state for this app; such errors are not failures.
-    pub fn is_offline(&self) -> bool {
-        matches!(self, Self::Transport { err, .. } if err.is_connect() || err.is_timeout() || err.is_request())
-    }
-}
-
-impl fmt::Display for EndpointError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Transport { url, err } => write!(f, "{url}: {err}"),
-            Self::Status { url, status } => write!(f, "{url}: HTTP {status}"),
-            Self::Json { url, err } => write!(f, "{url}: invalid JSON: {err}"),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum CheckError {
-    Aborted,
-    Failed { edge: Option<EndpointError>, api: EndpointError },
-}
-
-impl CheckError {
-    pub fn is_offline(&self) -> bool {
-        match self {
-            Self::Aborted => true,
-            Self::Failed { api, .. } => api.is_offline(),
-        }
-    }
-}
-
-impl fmt::Display for CheckError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Aborted => write!(f, "aborted"),
-            Self::Failed { edge: Some(e), api } => write!(f, "edge: {e}; api: {api}"),
-            Self::Failed { edge: None, api } => write!(f, "api: {api}"),
-        }
-    }
 }
 
 pub struct Client {
@@ -172,7 +104,18 @@ pub struct Client {
 
 impl Client {
     pub fn new(cfg: Config) -> Self {
-        let http = reqwest::Client::builder().timeout(TIMEOUT).user_agent(USER_AGENT).build().expect("http client");
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = &cfg.download_token {
+            let mut v = reqwest::header::HeaderValue::from_str(token).expect("download token header");
+            v.set_sensitive(true);
+            headers.insert(DOWNLOAD_TOKEN_HEADER, v);
+        }
+        let http = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .user_agent(USER_AGENT)
+            .default_headers(headers)
+            .build()
+            .expect("http client");
         Self { cfg, http }
     }
 
@@ -183,71 +126,9 @@ impl Client {
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
-
-    // `abort` flipping to true cancels the request in flight; like the SDK's AbortSignal it also
-    // suppresses the API fallback.
-    pub async fn check(&self, o: &CheckOptions<'_>, abort: &mut watch::Receiver<bool>) -> Result<UpdateResponse, CheckError> {
-        let mut edge_err = None;
-        if let Some(edge) = &self.cfg.edge {
-            let url = edge_url(edge, &self.cfg, o, "manual");
-            match cancellable(abort, self.request(&url, o.device_id)).await {
-                None => return Err(CheckError::Aborted),
-                Some(Ok(raw)) => {
-                    let resp = parse_response(&raw, o.device_id, Source::Edge);
-                    if let Some(id) = o.device_id {
-                        let beacon = beacon_url(&self.cfg, o, !resp.update_available);
-                        if let Some(Err(e)) = cancellable(abort, self.beacon(beacon, id)).await {
-                            eprintln!("faynosync: telemetry beacon: {e}");
-                        }
-                    }
-                    return Ok(resp);
-                }
-                Some(Err(e)) => {
-                    if *abort.borrow() {
-                        return Err(CheckError::Aborted);
-                    }
-                    edge_err = Some(e);
-                }
-            }
-        }
-        let url = check_url(&self.cfg.base, &self.cfg, o, "manual");
-        match cancellable(abort, self.request(&url, o.device_id)).await {
-            None => Err(CheckError::Aborted),
-            Some(Ok(raw)) => Ok(parse_response(&raw, o.device_id, Source::Api)),
-            Some(Err(api)) => Err(CheckError::Failed { edge: edge_err, api }),
-        }
-    }
-
-    async fn request(&self, url: &Url, device_id: Option<&str>) -> Result<Value, EndpointError> {
-        let mut req = self.http.get(url.clone()).header("Accept", "application/json");
-        if let Some(id) = device_id {
-            req = req.header("X-Device-ID", id);
-        }
-        let res = req.send().await.map_err(|err| EndpointError::Transport { url: url.to_string(), err })?;
-        if res.status() != StatusCode::OK {
-            return Err(EndpointError::Status { url: url.to_string(), status: res.status() });
-        }
-        let body = res.bytes().await.map_err(|err| EndpointError::Transport { url: url.to_string(), err })?;
-        serde_json::from_slice(&body).map_err(|e| EndpointError::Json { url: url.to_string(), err: e.to_string() })
-    }
-
-    // faynoSync answers 204; the SDK only accepts 200 and swallows the error, so any 2xx is fine here.
-    async fn beacon(&self, url: Url, device_id: &str) -> Result<(), EndpointError> {
-        let res = self
-            .http
-            .get(url.clone())
-            .header("X-Device-ID", device_id)
-            .send()
-            .await
-            .map_err(|err| EndpointError::Transport { url: url.to_string(), err })?;
-        if !res.status().is_success() {
-            return Err(EndpointError::Status { url: url.to_string(), status: res.status() });
-        }
-        Ok(())
-    }
 }
 
-async fn cancellable<T>(abort: &mut watch::Receiver<bool>, fut: impl std::future::Future<Output = T>) -> Option<T> {
+pub async fn cancellable<T>(abort: &mut watch::Receiver<bool>, fut: impl std::future::Future<Output = T>) -> Option<T> {
     if *abort.borrow() {
         return None;
     }
@@ -324,21 +205,6 @@ pub fn report_url(cfg: &Config) -> Url {
     join_path(&cfg.base, "reports/ingest")
 }
 
-pub fn beacon_url(cfg: &Config, o: &CheckOptions, is_latest: bool) -> Url {
-    with_query(
-        join_path(&cfg.base, "telemetry/beacon"),
-        &[
-            ("app_name", &cfg.app),
-            ("version", o.version),
-            ("channel", &cfg.channel),
-            ("platform", o.platform),
-            ("arch", o.arch),
-            ("owner", &cfg.owner),
-            ("is_latest", if is_latest { "true" } else { "false" }),
-        ],
-    )
-}
-
 // sha256(deviceId + ":" + seed), first 8 bytes as a big-endian u64, modulo 100.
 pub fn rollout_bucket(device_id: &str, seed: &str) -> u8 {
     let digest = Sha256::digest(format!("{device_id}:{seed}"));
@@ -355,50 +221,16 @@ pub fn evaluate_rollout(percent: f64, seed: &str, device_id: Option<&str>) -> Ro
     }
 }
 
-pub fn parse_response(raw: &Value, device_id: Option<&str>, source: Source) -> UpdateResponse {
-    let str_field = |k: &str| raw.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let bool_field = |k: &str| raw.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let mut package_urls: Vec<(String, String)> = raw
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| Some((k.strip_prefix("update_url_")?.to_string(), v.as_str()?.to_string())))
-        .collect();
-    package_urls.sort();
-
-    let mut update_available = bool_field("update_available");
-    let mut gated = false;
-    // Same test as the SDK: a non-numeric percent or a non-string seed means no rollout at all.
-    let rollout = raw.get("rollout").and_then(|r| {
-        let percent = r.get("percent")?.as_f64()?;
-        let seed = r.get("seed")?.as_str()?;
-        Some(evaluate_rollout(percent, seed, device_id))
-    });
-    if let Some(r) = &rollout {
-        if update_available && !r.eligible {
-            update_available = false;
-            gated = true;
-        }
-    }
-    // An install outside the rollout also loses the URLs, so nothing can bypass the gate.
-    UpdateResponse {
-        update_available,
-        update_url: if gated { String::new() } else { str_field("update_url") },
-        package_urls: if gated { Vec::new() } else { package_urls },
-        changelog: str_field("changelog"),
-        critical: bool_field("critical"),
-        is_intermediate_required: bool_field("is_intermediate_required"),
-        possible_rollback: bool_field("possible_rollback"),
-        source,
-        rollout,
-    }
+// Same test as the SDK: a non-numeric percent or a non-string seed means no rollout at all.
+pub fn rollout(raw: &Value, device_id: Option<&str>) -> Option<Rollout> {
+    let r = raw.get("rollout")?;
+    Some(evaluate_rollout(r.get("percent")?.as_f64()?, r.get("seed")?.as_str()?, device_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -432,46 +264,21 @@ mod tests {
     }
 
     #[test]
-    fn rollout_gates_and_blanks_urls() {
-        let raw = json!({"update_available": true, "update_url": "https://d/app", "update_url_dmg": "https://d/app.dmg",
-            "rollout": {"percent": 20, "seed": SEED}});
-        let inside = parse_response(&raw, Some("device-1"), Source::Api);
-        assert!(inside.update_available);
-        assert_eq!(inside.update_url, "https://d/app");
-        let outside = parse_response(&raw, Some("device-2"), Source::Api);
-        assert!(!outside.update_available);
-        assert_eq!(outside.update_url, "");
-        assert!(outside.package_urls.is_empty());
-        assert_eq!(outside.rollout.unwrap().bucket, Some(22));
-        let anonymous = parse_response(&raw, None, Source::Api);
-        assert!(!anonymous.update_available);
-        assert_eq!(anonymous.rollout.unwrap().bucket, None);
+    fn rollout_from_check_response() {
+        let raw = json!({"version": "1.0.1", "url": "https://d/app", "rollout": {"percent": 20, "seed": SEED}});
+        assert!(rollout(&raw, Some("device-1")).unwrap().eligible);
+        assert_eq!(rollout(&raw, Some("device-2")).unwrap().bucket, Some(22));
+        assert!(!rollout(&raw, Some("device-2")).unwrap().eligible);
+        assert!(!rollout(&raw, None).unwrap().eligible);
+        assert!(rollout(&json!({"version": "1.0.1"}), Some("device-2")).is_none());
     }
 
     #[test]
     fn malformed_rollout_is_no_rollout() {
-        for rollout in [json!({"seed": SEED}), json!({"percent": "20", "seed": SEED}), json!({"percent": 20}),
+        for r in [json!({"seed": SEED}), json!({"percent": "20", "seed": SEED}), json!({"percent": 20}),
             json!({"percent": 20, "seed": 5}), json!(null), json!("x"), json!([1])] {
-            let raw = json!({"update_available": true, "update_url": "https://d/app", "rollout": rollout});
-            let r = parse_response(&raw, Some("device-2"), Source::Api);
-            assert!(r.update_available, "{rollout}");
-            assert!(r.rollout.is_none(), "{rollout}");
+            assert!(rollout(&json!({"rollout": r}), Some("device-2")).is_none(), "{r}");
         }
-        let raw = json!({"update_available": true, "update_url": "https://d/app"});
-        assert!(parse_response(&raw, Some("device-2"), Source::Api).update_available);
-    }
-
-    #[test]
-    fn decodes_package_urls_sorted() {
-        let raw = json!({"update_available": true, "update_url_rpm": "r", "update_url_deb": "d", "update_url_app.tar.gz": "t",
-            "update_url_x": 5, "changelog": "### Changelog", "critical": true, "is_intermediate_required": true, "possible_rollback": true});
-        let r = parse_response(&raw, None, Source::Api);
-        assert_eq!(r.package_urls, vec![("app.tar.gz".into(), "t".into()), ("deb".into(), "d".into()), ("rpm".into(), "r".into())]);
-        assert_eq!(r.update_url, "");
-        assert!(r.critical && r.is_intermediate_required && r.possible_rollback);
-        assert_eq!(r.changelog, "### Changelog");
-        let empty = parse_response(&json!({"status": "no_content"}), None, Source::Edge);
-        assert!(!empty.update_available);
     }
 
     #[test]
@@ -494,14 +301,11 @@ mod tests {
     }
 
     #[test]
-    fn check_and_beacon_urls() {
+    fn check_and_report_urls() {
         let c = cfg("https://api.example/v1", None);
-        let u = check_url(&c.base, &c, &opts(None), "manual");
+        let u = check_url(&c.base, &c, &opts(None), "tauri");
         assert_eq!(u.path(), "/v1/checkVersion");
-        assert_eq!(u.query(), Some("app_name=test&version=0.0.0.5&channel=nightly&platform=darwin&arch=arm64&owner=admin&updater=manual"));
-        let b = beacon_url(&c, &opts(None), false);
-        assert_eq!(b.path(), "/v1/telemetry/beacon");
-        assert_eq!(b.query(), Some("app_name=test&version=0.0.0.5&channel=nightly&platform=darwin&arch=arm64&owner=admin&is_latest=false"));
+        assert_eq!(u.query(), Some("app_name=test&version=0.0.0.5&channel=nightly&platform=darwin&arch=arm64&owner=admin&updater=tauri"));
         let root = cfg("https://api.example/", None);
         assert_eq!(check_url(&root.base, &root, &opts(None), "tauri").path(), "/checkVersion");
         assert_eq!(report_url(&c).as_str(), "https://api.example/v1/reports/ingest");
@@ -522,177 +326,31 @@ mod tests {
         assert!(Config::parse("https://a.example", None, "o", "", "c", false, true).is_err());
     }
 
-    type Reply = fn(&str) -> (u16, String);
-    type Request = (String, Option<String>);
-
-    #[derive(Clone, Default)]
-    struct Seen(Arc<Mutex<Vec<Request>>>);
-
-    impl Seen {
-        fn paths(&self) -> Vec<String> {
-            self.0.lock().unwrap().iter().map(|(p, _)| p.clone()).collect()
+    #[tokio::test]
+    async fn download_token_header_only_when_configured() {
+        async fn first_request(token: Option<&str>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            let c = Config { download_token: token.map(Into::into), ..cfg(&api, None) };
+            let req = tokio::spawn(async move { Client::new(c).http().get(&api).send().await });
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+            req.await.unwrap().unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
         }
-    }
-
-    // A one-route-per-call HTTP server: `reply` maps the request path to (status, body).
-    async fn server(reply: Reply) -> (String, Seen) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen = Seen::default();
-        let log = seen.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else { return };
-                let log = log.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let target = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let device = req
-                        .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("x-device-id: ").map(|_| l[13..].trim().to_string()));
-                    log.0.lock().unwrap().push((target.clone(), device));
-                    let (status, body) = reply(target.split('?').next().unwrap());
-                    if status == 0 {
-                        return;
-                    }
-                    let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-        (format!("http://{addr}"), seen)
-    }
-
-    fn never() -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
-        std::mem::forget(tx);
-        rx
-    }
-
-    async fn run(api: &str, edge: Option<&str>, device: Option<&str>) -> Result<UpdateResponse, CheckError> {
-        Client::new(cfg(api, edge)).check(&opts(device), &mut never()).await
-    }
-
-    fn ok(body: &str) -> (u16, String) {
-        (200, body.into())
+        let token = format!("fnd_{}", "a".repeat(64));
+        assert!(first_request(Some(&token)).await.contains(&format!("x-download-token: {token}\r\n")));
+        assert!(!first_request(None).await.contains("x-download-token"));
     }
 
     #[tokio::test]
-    async fn api_only_sends_device_id_and_manual() {
-        let (api, seen) = server(|_| ok(r#"{"update_available":true,"update_url":"https://d/app"}"#)).await;
-        let r = run(&api, None, Some("device-1")).await.unwrap();
-        assert!(r.update_available);
-        assert_eq!(r.source, Source::Api);
-        let calls = seen.0.lock().unwrap().clone();
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].0.starts_with("/checkVersion?") && calls[0].0.ends_with("&updater=manual"));
-        assert_eq!(calls[0].1.as_deref(), Some("device-1"));
-    }
-
-    #[tokio::test]
-    async fn no_device_id_header_without_device() {
-        let (api, seen) = server(|_| ok(r#"{"update_available":false}"#)).await;
-        run(&api, None, None).await.unwrap();
-        assert_eq!(seen.0.lock().unwrap()[0].1, None);
-    }
-
-    #[tokio::test]
-    async fn edge_hit_skips_api_and_sends_beacon() {
-        let (api, api_seen) = server(|p| if p == "/telemetry/beacon" { (204, String::new()) } else { (500, String::new()) }).await;
-        let (edge, edge_seen) = server(|_| ok(r#"{"update_available":true}"#)).await;
-        let r = run(&api, Some(&edge), Some("device-1")).await.unwrap();
-        assert_eq!(r.source, Source::Edge);
-        assert_eq!(edge_seen.paths(), vec!["/responses/admin/test/nightly/darwin/arm64/manual/0.0.0.5.json"]);
-        let calls = api_seen.0.lock().unwrap().clone();
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].0.starts_with("/telemetry/beacon?") && calls[0].0.ends_with("&is_latest=false"));
-        assert_eq!(calls[0].1.as_deref(), Some("device-1"));
-    }
-
-    #[tokio::test]
-    async fn beacon_is_latest_when_no_update() {
-        let (api, api_seen) = server(|_| (204, String::new())).await;
-        let (edge, _) = server(|_| ok(r#"{"update_available":false}"#)).await;
-        run(&api, Some(&edge), Some("device-1")).await.unwrap();
-        assert!(api_seen.paths()[0].ends_with("&is_latest=true"));
-    }
-
-    #[tokio::test]
-    async fn no_beacon_without_device_id() {
-        let (api, api_seen) = server(|_| (204, String::new())).await;
-        let (edge, _) = server(|_| ok(r#"{"update_available":false}"#)).await;
-        assert_eq!(run(&api, Some(&edge), None).await.unwrap().source, Source::Edge);
-        assert!(api_seen.paths().is_empty());
-    }
-
-    #[tokio::test]
-    async fn beacon_failure_is_ignored() {
-        let (api, _) = server(|_| (500, "telemetry failed".into())).await;
-        let (edge, _) = server(|_| ok(r#"{"update_available":true,"update_url":"https://d/app"}"#)).await;
-        let r = run(&api, Some(&edge), Some("device-1")).await.unwrap();
-        assert_eq!((r.source, r.update_url.as_str()), (Source::Edge, "https://d/app"));
-    }
-
-    #[tokio::test]
-    async fn fallback_matrix() {
-        let (api, _) = server(|_| ok(r#"{"update_available":true}"#)).await;
-        let edges: [Reply; 4] = [
-            |_| (404, String::new()),
-            |_| (500, String::new()),
-            |_| ok("{"),
-            |_| (204, String::new()),
-        ];
-        for reply in edges {
-            let (edge, _) = server(reply).await;
-            assert_eq!(run(&api, Some(&edge), None).await.unwrap().source, Source::Api);
-        }
-        let (edge, _) = server(|_| (0, String::new())).await;
-        assert_eq!(run(&api, Some(&edge), None).await.unwrap().source, Source::Api, "connection dropped");
-        assert_eq!(run(&api, Some("http://127.0.0.1:9"), None).await.unwrap().source, Source::Api, "connection refused");
-    }
-
-    #[tokio::test]
-    async fn both_fail() {
-        let (api, _) = server(|_| (500, String::new())).await;
-        let (edge, _) = server(|_| (404, String::new())).await;
-        match run(&api, Some(&edge), None).await {
-            Err(CheckError::Failed { edge: Some(EndpointError::Status { .. }), api: EndpointError::Status { .. } }) => {}
-            other => panic!("{other:?}"),
-        }
-        let err = run("http://127.0.0.1:9", None, None).await.unwrap_err();
-        assert!(err.is_offline());
-    }
-
-    #[tokio::test]
-    async fn abort_means_no_fallback() {
-        let (api, api_seen) = server(|_| ok(r#"{"update_available":false}"#)).await;
-        let (edge, _) = server(|_| (404, String::new())).await;
-        let (tx, mut rx) = watch::channel(true);
-        let r = Client::new(cfg(&api, Some(&edge))).check(&opts(None), &mut rx).await;
-        assert!(matches!(r, Err(CheckError::Aborted)));
-        assert!(api_seen.paths().is_empty());
-        drop(tx);
-    }
-
-    #[tokio::test]
-    async fn abort_in_flight_cancels_edge_request() {
-        let (api, api_seen) = server(|_| ok(r#"{"update_available":false}"#)).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let edge = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let _held = listener.accept().await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        });
+    async fn abort_cancels_in_flight() {
         let (tx, mut rx) = watch::channel(false);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            tx.send(true).unwrap();
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        });
-        let r = Client::new(cfg(&api, Some(&edge))).check(&opts(None), &mut rx).await;
-        assert!(matches!(r, Err(CheckError::Aborted)));
-        assert!(api_seen.paths().is_empty());
+        let pending = cancellable(&mut rx, std::future::pending::<()>());
+        tx.send_replace(true);
+        assert!(pending.await.is_none());
+        assert!(cancellable(&mut rx, async { 1 }).await.is_none());
     }
 }
