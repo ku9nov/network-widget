@@ -10,7 +10,7 @@ provider, or the networks beyond it.
 - **Panel** (left click): status, latency/loss/jitter per target with sparklines, line traffic, the
   route to 1.1.1.1 / 8.8.8.8.
 - **Dashboard:**
-  - latency, loss and traffic charts (live 30 min, 24 h, 7 days);
+  - latency, loss, traffic and DNS charts (live 30 min, 24 h, 7 days);
   - both routes hop by hop;
   - route history with a then/latest comparison;
   - the provider's BGP neighbours;
@@ -36,6 +36,7 @@ Click a row to pin the popup, then select or Copy its text.
 |---|---|---|
 | No network connection | no interface with a gateway | yes |
 | Outage | 1.1.1.1 and 8.8.8.8 both silent for 10 s; located by the farthest point still answering: router, provider, or the provider's upstream | yes |
+| DNS outage | pings pass, but the router's resolver, which answered before on this network, has not answered for 20 s; says whether 1.1.1.1 still resolves | yes |
 | Packet loss | ≥ 5 % to both 1.1.1.1 and 8.8.8.8 over 60 s, held 20 s; says where loss starts (router/Wi-Fi, provider, beyond) | from 15 %; below that, status and event only |
 | High latency | 60 s median > max(3 × baseline, baseline + 40 ms); baseline = 10th percentile over 30 min | yes |
 | Recovery | 5 s after an outage, 30 s after degradation; reports the whole episode duration | yes |
@@ -52,6 +53,10 @@ destination is not flagged.
 ## How it measures
 
 - **ICMP echo every second** to the four targets and to every hop of both routes, like `mtr`.
+- **DNS every 5 s** to the router (port 53) and to 1.1.1.1: an A query for a random name, so the
+  router's cache cannot hide a dead upstream. NOERROR or NXDOMAIN counts as an answer; SERVFAIL,
+  REFUSED or no reply in 2 s as a failure. Charted as DNS response time and failures (live,
+  24 h, 7 days) and stored per minute as roles `dns_router` / `dns_public`.
 - **Traces:** system `traceroute` / `tracert` to both destinations every minute, and immediately
   when the status changes.
 - **VPN bypass:** probes are bound to the physical interface that has a gateway. A full-tunnel

@@ -22,6 +22,13 @@ const LOSS_PCT: f64 = 5.0;
 // Wi-Fi alone (AWDL on a Mac) produces short bursts of 5-10 % loss; notify only above this.
 const LOSS_ALERT_PCT: f64 = 15.0;
 const ICMP_UNAVAILABLE_AFTER_MS: i64 = 5 * 60_000;
+const DNS_EVERY: Duration = Duration::from_secs(5);
+const DNS_DOWN_MS: i64 = 20_000;
+// 30 min at one probe per 5 s, the span of the live charts.
+const DNS_CAP: usize = 360;
+pub const DNS_ROUTER: &str = "dns_router";
+pub const DNS_PUBLIC: &str = "dns_public";
+pub const DNS_ROLES: [(&str, &str); 2] = [(DNS_ROUTER, "Router DNS"), (DNS_PUBLIC, "Cloudflare DNS")];
 
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -93,6 +100,9 @@ pub struct State {
     pub wireless: bool,
     pub isp: Option<IpAddr>,
     pub series: HashMap<IpAddr, Series>,
+    pub dns: HashMap<&'static str, Series>,
+    // Resolvers that answered at least once on this link; a gateway without DNS is never blamed.
+    dns_seen: HashSet<&'static str>,
     pub traffic: VecDeque<(i64, f64, f64)>,
     pub routes: BTreeMap<&'static str, Route>,
     seen_paths: HashMap<&'static str, Vec<(i64, Vec<String>)>>,
@@ -121,6 +131,8 @@ impl State {
             wireless: false,
             isp: None,
             series: HashMap::new(),
+            dns: HashMap::new(),
+            dns_seen: HashSet::new(),
             traffic: VecDeque::with_capacity(LIVE_CAP),
             routes: BTreeMap::new(),
             seen_paths: HashMap::new(),
@@ -176,6 +188,18 @@ impl State {
         }
     }
 
+    pub fn record_dns(&mut self, now: i64, role: &'static str, rtt: Option<f64>) {
+        if rtt.is_some() {
+            self.dns_seen.insert(role);
+        }
+        self.dns.entry(role).or_insert_with(|| Series::new(DNS_CAP)).push(Sample { ts: now, rtt });
+    }
+
+    fn reset_dns(&mut self) {
+        self.dns.clear();
+        self.dns_seen.clear();
+    }
+
     // No link means every target is unreachable; record that, so history shows the outage
     // as loss instead of a gap and the learned baseline survives.
     pub fn record_offline(&mut self, now: i64) {
@@ -201,7 +225,14 @@ impl State {
     }
 
     fn down(&self, ip: IpAddr, now: i64) -> bool {
-        let Some(s) = self.series.get(&ip) else { return false };
+        self.series.get(&ip).is_some_and(|s| self.silent(s, now, DOWN_MS))
+    }
+
+    fn dns_down(&self, role: &str, now: i64) -> bool {
+        self.dns_seen.contains(role) && self.dns.get(role).is_some_and(|s| self.silent(s, now, DNS_DOWN_MS))
+    }
+
+    fn silent(&self, s: &Series, now: i64, limit: i64) -> bool {
         let recent = s.samples.iter().filter(|x| x.ts >= self.resume_ts);
         let mut first = None;
         let mut last_ok = None;
@@ -212,8 +243,8 @@ impl State {
             }
         }
         match (last_ok, first) {
-            (Some(t), _) => now - t >= DOWN_MS,
-            (None, Some(f)) => now - f >= DOWN_MS,
+            (Some(t), _) => now - t >= limit,
+            (None, Some(f)) => now - f >= limit,
             _ => false,
         }
     }
@@ -272,6 +303,15 @@ impl State {
                 "No internet: provider is not responding"
             } else {
                 "No internet: router is not responding"
+            };
+            return (Level::Outage, text.into());
+        }
+        // Pings pass but names don't resolve: for every device using this router the internet is down.
+        if self.dns_down(DNS_ROUTER, now) {
+            let text = if self.dns_down(DNS_PUBLIC, now) {
+                "No internet: DNS is not answering (router and 1.1.1.1), pings work"
+            } else {
+                "No internet: DNS on the router is not answering, pings work"
             };
             return (Level::Outage, text.into());
         }
@@ -411,6 +451,12 @@ impl State {
                 if st.sent > 0 {
                     store.insert_minute(from, t.role, &st);
                 }
+            }
+        }
+        for (role, s) in &self.dns {
+            let st = s.window(from, from + 60_000);
+            if st.sent > 0 {
+                store.insert_minute(from, role, &st);
             }
         }
         store.insert_traffic(from, self.minute_rx, self.minute_tx);
@@ -592,6 +638,14 @@ pub struct RouteSnap {
 }
 
 #[derive(Serialize)]
+pub struct DnsSnap {
+    pub role: &'static str,
+    pub label: &'static str,
+    pub last: Option<Sample>,
+    pub stats: WindowStats,
+}
+
+#[derive(Serialize)]
 pub struct Snapshot {
     pub ts: i64,
     pub level: Level,
@@ -604,10 +658,22 @@ pub struct Snapshot {
     pub baseline: Option<f64>,
     pub events_rev: u64,
     pub targets: Vec<TargetSnap>,
+    pub dns: Vec<DnsSnap>,
     pub routes: Vec<RouteSnap>,
 }
 
 impl State {
+    fn dns_snaps(&self, now: i64) -> Vec<DnsSnap> {
+        let from = (now - STAT_WINDOW_MS).max(self.resume_ts);
+        DNS_ROLES
+            .iter()
+            .filter_map(|(role, label)| {
+                let s = self.dns.get(role)?;
+                Some(DnsSnap { role, label, last: s.last(), stats: s.window(from, now + 1) })
+            })
+            .collect()
+    }
+
     pub fn snapshot(&self, now: i64, lookup: &Lookup) -> Snapshot {
         let last = |ip: IpAddr| self.series.get(&ip).and_then(|s| s.last()).and_then(|s| s.rtt);
         let targets = self
@@ -653,6 +719,7 @@ impl State {
             baseline: self.baseline(now),
             events_rev: self.events_rev,
             targets,
+            dns: self.dns_snaps(now),
             routes,
         }
     }
@@ -719,6 +786,7 @@ pub async fn ping_loop(mon: Arc<Monitor>, sink: Arc<dyn Sink>) {
                 st.iface = l.as_ref().map(|l| l.iface.clone());
                 st.vpn = l.as_ref().and_then(|l| l.vpn.clone());
                 st.wireless = l.as_ref().is_some_and(|l| l.wireless);
+                st.reset_dns();
                 link = l;
                 mon.trace_now.notify_one();
             }
@@ -796,6 +864,24 @@ pub async fn ping_loop(mon: Arc<Monitor>, sink: Arc<dyn Sink>) {
             mon.store.prune(now);
         }
         sink.snapshot(&snap);
+    }
+}
+
+// Asks the router's resolver and 1.1.1.1 directly, bound to the physical link like the pings.
+pub async fn dns_loop(mon: Arc<Monitor>) {
+    let mut interval = tokio::time::interval(DNS_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some(l) = physical_link() else { continue };
+        let (router, public) = tokio::join!(crate::dns::probe(l.gateway, l.index), crate::dns::probe(CLOUDFLARE, l.index));
+        let now = now_ms();
+        let mut st = mon.state.lock().unwrap();
+        if st.gateway != Some(l.gateway) {
+            continue;
+        }
+        st.record_dns(now, DNS_ROUTER, router);
+        st.record_dns(now, DNS_PUBLIC, public);
     }
 }
 
@@ -1114,6 +1200,90 @@ mod tests {
         let ev = feed(&mut s, 600_000, 605_000, |_, _| Some(8.0));
         assert_eq!(s.level, Level::Ok);
         assert!(ev.is_empty());
+    }
+
+    fn feed_dns(s: &mut State, from: i64, to: i64, router: Option<f64>, public: Option<f64>) -> Vec<(Event, Option<Notice>)> {
+        let mut out = Vec::new();
+        for t in (from..to).step_by(1000) {
+            if t % 5000 == 0 {
+                s.record_dns(t, DNS_ROUTER, router);
+                s.record_dns(t, DNS_PUBLIC, public);
+            }
+            let res: Vec<_> = [GW, ISP, CLOUDFLARE, GOOGLE].iter().map(|ip| (*ip, Some(8.0))).collect();
+            s.record_pings(t, &res);
+            out.extend(s.step_status(t));
+        }
+        out
+    }
+
+    #[test]
+    fn router_dns_failure_with_working_pings_is_outage() {
+        let mut s = state();
+        feed_dns(&mut s, 0, 30_000, Some(3.0), Some(10.0));
+        assert_eq!(s.level, Level::Ok);
+        let ev = feed_dns(&mut s, 30_000, 45_000, None, Some(10.0));
+        assert_eq!(s.level, Level::Ok, "under the 20 s hold");
+        assert!(ev.is_empty());
+        let ev = feed_dns(&mut s, 45_000, 60_000, None, Some(10.0));
+        assert_eq!(s.level, Level::Outage);
+        assert_eq!(s.text, "No internet: DNS on the router is not answering, pings work");
+        assert_eq!(ev.last().unwrap().1.as_ref().unwrap().title, "Internet is down");
+        let ev = feed_dns(&mut s, 60_000, 75_000, Some(3.0), Some(10.0));
+        assert_eq!(s.level, Level::Ok);
+        assert_eq!(ev.last().unwrap().1.as_ref().unwrap().title, "Internet is back");
+    }
+
+    #[test]
+    fn dns_failure_on_both_resolvers() {
+        let mut s = state();
+        feed_dns(&mut s, 0, 30_000, Some(3.0), Some(10.0));
+        feed_dns(&mut s, 30_000, 60_000, None, None);
+        assert_eq!(s.text, "No internet: DNS is not answering (router and 1.1.1.1), pings work");
+    }
+
+    #[test]
+    fn gateway_without_dns_or_blocked_public_dns_is_not_outage() {
+        let mut s = state();
+        feed_dns(&mut s, 0, 90_000, None, Some(10.0));
+        assert_eq!(s.level, Level::Ok);
+        let mut s = state();
+        feed_dns(&mut s, 0, 30_000, Some(3.0), Some(10.0));
+        feed_dns(&mut s, 30_000, 90_000, Some(3.0), None);
+        assert_eq!(s.level, Level::Ok);
+    }
+
+    #[test]
+    fn dns_history_is_dropped_on_link_change() {
+        let mut s = state();
+        feed_dns(&mut s, 0, 30_000, Some(3.0), Some(10.0));
+        s.reset_dns();
+        feed_dns(&mut s, 30_000, 90_000, None, Some(10.0));
+        assert_eq!(s.level, Level::Ok);
+    }
+
+    #[test]
+    fn dns_minutes_are_stored() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut s = state();
+        feed_dns(&mut s, 60_000, 120_000, Some(3.0), None);
+        s.minute_rollover(60_000, &store);
+        s.minute_rollover(120_000, &store);
+        let m = store.minutes(0);
+        let r = m.iter().find(|m| m.role == DNS_ROUTER).unwrap();
+        assert_eq!((r.avg, r.loss), (Some(3.0), 0.0));
+        assert_eq!(m.iter().find(|m| m.role == DNS_PUBLIC).unwrap().loss, 100.0);
+        let snap = s.dns_snaps(119_000);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].stats.recv, 12);
+    }
+
+    #[test]
+    fn dns_silence_across_sleep_is_not_outage() {
+        let mut s = state();
+        feed_dns(&mut s, 0, 30_000, Some(3.0), Some(10.0));
+        s.mark_resume(600_000);
+        feed_dns(&mut s, 600_000, 610_000, None, Some(10.0));
+        assert_eq!(s.level, Level::Ok);
     }
 
     fn info(asn: u32) -> HopInfo {

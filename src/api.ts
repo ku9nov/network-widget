@@ -61,7 +61,19 @@ export interface Snapshot {
   baseline: number | null;
   events_rev: number;
   targets: TargetSnap[];
+  dns: DnsSnap[];
   routes: RouteSnap[];
+}
+
+export type DnsRole = "dns_router" | "dns_public";
+export const DNS_ROLES: DnsRole[] = ["dns_router", "dns_public"];
+export const DNS_LABEL: Record<DnsRole, string> = { dns_router: "Router DNS", dns_public: "Cloudflare DNS" };
+
+export interface DnsSnap {
+  role: DnsRole;
+  label: string;
+  last: Sample | null;
+  stats: WindowStats;
 }
 
 export type Role = "gateway" | "isp" | "cloudflare" | "google";
@@ -88,11 +100,12 @@ export interface Sample {
 
 export interface Live {
   targets: { role: Role; label: string; ip: string; data: Sample[] }[];
+  dns: { role: DnsRole; label: string; data: Sample[] }[];
   traffic: [number, number, number][];
 }
 
 export interface History {
-  minutes: { ts: number; role: Role; avg: number | null; loss: number }[];
+  minutes: { ts: number; role: Role | DnsRole; avg: number | null; loss: number }[];
   traffic: [number, number, number][];
   pauses: [number, number][];
 }

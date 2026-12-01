@@ -31,3 +31,4 @@ futures-util = "0.3"
 percent-encoding = "2"
 flate2 = "1"
 base64 = "0.22"
+socket2 = { version = "0.6", features = ["all"] }

@@ -1,3 +1,4 @@
+mod dns;
 mod fayno;
 mod lookup;
 mod monitor;
@@ -39,8 +40,16 @@ struct LiveSeries {
 }
 
 #[derive(Serialize)]
+struct LiveDns {
+    role: &'static str,
+    label: &'static str,
+    data: Vec<stats::Sample>,
+}
+
+#[derive(Serialize)]
 struct Live {
     targets: Vec<LiveSeries>,
+    dns: Vec<LiveDns>,
     traffic: Vec<(i64, f64, f64)>,
 }
 
@@ -57,7 +66,15 @@ fn get_live(mon: Mon) -> Live {
             ip: t.ip,
         })
         .collect();
-    Live { targets, traffic: st.traffic.iter().copied().collect() }
+    let dns = monitor::DNS_ROLES
+        .iter()
+        .map(|(role, label)| LiveDns {
+            role,
+            label,
+            data: st.dns.get(role).map(|s| s.samples.iter().copied().collect()).unwrap_or_default(),
+        })
+        .collect();
+    Live { targets, dns, traffic: st.traffic.iter().copied().collect() }
 }
 
 #[derive(Serialize)]
@@ -213,6 +230,7 @@ pub fn run() {
             }
             let sink: Arc<dyn Sink> = Arc::new(AppSink(app.handle().clone()));
             tauri::async_runtime::spawn(monitor::ping_loop(mon.clone(), sink.clone()));
+            tauri::async_runtime::spawn(monitor::dns_loop(mon.clone()));
             tauri::async_runtime::spawn(monitor::trace_loop(mon, sink));
             #[cfg(debug_assertions)]
             if let Ok(spec) = std::env::var("NETWIDGET_SHOW") {

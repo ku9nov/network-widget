@@ -1,6 +1,24 @@
 import { listen } from "@tauri-apps/api/event";
 import type uPlot from "uplot";
-import { api, bits, clock, esc, hasSelectionIn, LEVEL_LABEL, lossClass, ms, NetEvent, pct, Role, ROLE_LABEL, ROLES, Snapshot } from "./api";
+import {
+  api,
+  bits,
+  clock,
+  DNS_LABEL,
+  DNS_ROLES,
+  DnsRole,
+  esc,
+  hasSelectionIn,
+  LEVEL_LABEL,
+  lossClass,
+  ms,
+  NetEvent,
+  pct,
+  Role,
+  ROLE_LABEL,
+  ROLES,
+  Snapshot,
+} from "./api";
 import { Band, legend, makeChart, SeriesDef, setBands } from "./chart";
 import { neighboursCard, routeHistoryCard } from "./history";
 import { bindAsnTooltips, bindHopTooltips, resetHopIndex, routeTable, targetTip } from "./routes";
@@ -9,6 +27,10 @@ import { settingsCard } from "./update";
 const LIVE_POINTS = 1800;
 const LOSS_WINDOW = 10;
 const COLOR: Record<Role, string> = { gateway: "--series-1", isp: "--series-2", cloudflare: "--series-3", google: "--series-4" };
+const DNS_COLOR: Record<DnsRole, string> = { dns_router: "--series-1", dns_public: "--series-3" };
+// One DNS probe per 5 s: 360 points span the same 30 min as the ping charts, 6 points are 30 s.
+const DNS_LIVE_POINTS = 360;
+const DNS_LOSS_WINDOW = 6;
 
 type Range = 0 | 24 | 168;
 
@@ -46,6 +68,16 @@ export async function dashboard(root: HTMLElement) {
         </section>
       </div>
       <div class="two">
+        <section class="card">
+          <div class="card-head"><h2>DNS response time</h2>${legend(dnsDefs(ms))}</div>
+          <div id="dns"></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2 id="dns-fail-title">DNS failures</h2>${legend(dnsDefs(pct))}</div>
+          <div id="dnsfail"></div>
+        </section>
+      </div>
+      <div class="two">
         <section class="card"><div class="card-head"><h2>Route to 1.1.1.1</h2></div><div class="route-body" data-dest="cloudflare"></div></section>
         <section class="card"><div class="card-head"><h2>Route to 8.8.8.8</h2></div><div class="route-body" data-dest="google"></div></section>
       </div>
@@ -70,11 +102,16 @@ export async function dashboard(root: HTMLElement) {
   const lat = makeChart($("#lat"), latDefs, { height: 240, yFmt: (v) => `${v} ms`, timeFmt });
   const loss = makeChart($("#loss"), lossDefs(), { height: 160, yFmt: (v) => `${v}%`, yMax: 10, timeFmt, stepped: true });
   const traffic = makeChart($("#traffic"), trafficDefs(), { height: 160, yFmt: (v) => bits(v).replace("bit/s", ""), timeFmt });
+  const dnsLat = makeChart($("#dns"), dnsDefs(ms), { height: 160, yFmt: (v) => `${v} ms`, timeFmt });
+  const dnsFail = makeChart($("#dnsfail"), dnsDefs(pct), { height: 160, yFmt: (v) => `${v}%`, yMax: 10, timeFmt, stepped: true });
+  const charts = [lat, loss, traffic, dnsLat, dnsFail];
 
   // Live buffers, x in seconds
   const xs: number[] = [];
   const rtt: Record<Role, (number | null)[]> = { gateway: [], isp: [], cloudflare: [], google: [] };
   const tr: { x: number[]; rx: number[]; tx: number[] } = { x: [], rx: [], tx: [] };
+  const dx: number[] = [];
+  const drtt: Record<DnsRole, (number | null)[]> = { dns_router: [], dns_public: [] };
 
   async function loadLive() {
     const l = await api.live();
@@ -90,7 +127,28 @@ export async function dashboard(root: HTMLElement) {
     tr.rx = [];
     tr.tx = [];
     for (const t of l.traffic) pushTraffic(t[0] / 1000, t[1], t[2]);
+    const dByTs = new Map<number, Partial<Record<DnsRole, number | null>>>();
+    for (const d of l.dns) for (const s of d.data) (dByTs.get(s.ts) ?? dByTs.set(s.ts, {}).get(s.ts)!)[d.role] = s.rtt;
+    dx.length = 0;
+    DNS_ROLES.forEach((r) => (drtt[r].length = 0));
+    for (const ts of [...dByTs.keys()].sort((a, b) => a - b)) {
+      const v = dByTs.get(ts)!;
+      pushDns(ts / 1000, (r) => v[r] ?? null);
+    }
     drawLive();
+  }
+
+  function pushDns(x: number, val: (r: DnsRole) => number | null) {
+    if (dx.length && x - dx[dx.length - 1] > 15) {
+      dx.push(dx[dx.length - 1] + 5);
+      DNS_ROLES.forEach((r) => drtt[r].push(null));
+    }
+    dx.push(x);
+    DNS_ROLES.forEach((r) => drtt[r].push(val(r)));
+    if (dx.length > DNS_LIVE_POINTS) {
+      dx.shift();
+      DNS_ROLES.forEach((r) => drtt[r].shift());
+    }
   }
 
   // After a pause the next sample is seconds or hours later; a null point breaks the line there.
@@ -114,12 +172,12 @@ export async function dashboard(root: HTMLElement) {
     tr.tx.push(txv);
   }
 
-  function rollingLoss(v: (number | null)[]): (number | null)[] {
+  function rollingLoss(v: (number | null)[], win = LOSS_WINDOW): (number | null)[] {
     return v.map((_, i) => {
-      if (i < LOSS_WINDOW - 1) return null;
+      if (i < win - 1) return null;
       let lost = 0;
-      for (let k = i - LOSS_WINDOW + 1; k <= i; k++) if (v[k] == null) lost++;
-      return (100 * lost) / LOSS_WINDOW;
+      for (let k = i - win + 1; k <= i; k++) if (v[k] == null) lost++;
+      return (100 * lost) / win;
     });
   }
 
@@ -127,6 +185,8 @@ export async function dashboard(root: HTMLElement) {
     lat.setData([xs, ...ROLES.map((r) => rtt[r])] as uPlot.AlignedData);
     loss.setData([xs, rollingLoss(rtt.cloudflare), rollingLoss(rtt.google)] as uPlot.AlignedData);
     traffic.setData([tr.x, tr.rx, tr.tx] as uPlot.AlignedData);
+    dnsLat.setData([dx, ...DNS_ROLES.map((r) => drtt[r])] as uPlot.AlignedData);
+    dnsFail.setData([dx, ...DNS_ROLES.map((r) => rollingLoss(drtt[r], DNS_LOSS_WINDOW))] as uPlot.AlignedData);
   }
 
   // A minute missing from the store (app not running) becomes a null point, so lines break there.
@@ -145,15 +205,21 @@ export async function dashboard(root: HTMLElement) {
     const measured = [...new Set(h.minutes.map((m) => m.ts / 1000))].sort((a, b) => a - b);
     const hx = withGaps(measured);
     hx.forEach((t, i) => idx.set(t * 1000, i));
-    const avg: Record<Role, (number | null)[]> = Object.fromEntries(ROLES.map((r) => [r, hx.map(() => null)])) as never;
-    const lossBy: Record<Role, (number | null)[]> = Object.fromEntries(ROLES.map((r) => [r, hx.map(() => null)])) as never;
+    const all = [...ROLES, ...DNS_ROLES];
+    type AnyRole = (typeof all)[number];
+    const avg: Record<AnyRole, (number | null)[]> = Object.fromEntries(all.map((r) => [r, hx.map(() => null)])) as never;
+    const lossBy: Record<AnyRole, (number | null)[]> = Object.fromEntries(all.map((r) => [r, hx.map(() => null)])) as never;
     for (const m of h.minutes) {
+      // A role this build does not know (written by a newer one) must not break the charts.
+      if (!(m.role in avg)) continue;
       const i = idx.get(m.ts)!;
       avg[m.role][i] = m.avg;
       lossBy[m.role][i] = m.loss;
     }
     lat.setData([hx, ...ROLES.map((r) => avg[r])] as uPlot.AlignedData);
     loss.setData([hx, lossBy.cloudflare, lossBy.google] as uPlot.AlignedData);
+    dnsLat.setData([hx, ...DNS_ROLES.map((r) => avg[r])] as uPlot.AlignedData);
+    dnsFail.setData([hx, ...DNS_ROLES.map((r) => lossBy[r])] as uPlot.AlignedData);
     const tx = withGaps(h.traffic.map((t) => t[0] / 1000));
     const byTs = new Map(h.traffic.map((t) => [t[0] / 1000, t]));
     traffic.setData([
@@ -164,7 +230,7 @@ export async function dashboard(root: HTMLElement) {
     const max = Date.now() / 1000;
     const min = max - hours * 3600;
     const bands = gapBands(measured, h.pauses, min, max);
-    for (const c of [lat, loss, traffic]) {
+    for (const c of charts) {
       c.setScale("x", { min, max });
       setBands(c, bands);
     }
@@ -199,6 +265,13 @@ export async function dashboard(root: HTMLElement) {
       tr.x.shift();
       tr.rx.shift();
       tr.tx.shift();
+    }
+    const dts = Math.max(0, ...s.dns.map((d) => d.last?.ts ?? 0)) / 1000;
+    if (dts && (!dx.length || dts > dx[dx.length - 1])) {
+      pushDns(dts, (r) => {
+        const last = s.dns.find((d) => d.role === r)?.last;
+        return last && last.ts / 1000 === dts ? last.rtt : null;
+      });
     }
   }
 
@@ -256,8 +329,9 @@ export async function dashboard(root: HTMLElement) {
       range = Number(b.dataset.range) as Range;
       root.querySelectorAll(".seg button").forEach((x) => x.classList.toggle("on", x === b));
       $("#loss-title").textContent = range === 0 ? "Packet loss, rolling 10 s" : "Packet loss per minute";
+      $("#dns-fail-title").textContent = range === 0 ? "DNS failures, rolling 30 s" : "DNS failures per minute";
       if (range === 0) {
-        for (const c of [lat, loss, traffic]) setBands(c, []);
+        for (const c of charts) setBands(c, []);
         drawLive();
       } else await loadHistory(range);
     }),
@@ -271,6 +345,7 @@ export async function dashboard(root: HTMLElement) {
   setInterval(() => range !== 0 && loadHistory(range), 60_000);
 
   $("#loss-title").textContent = "Packet loss, rolling 10 s";
+  $("#dns-fail-title").textContent = "DNS failures, rolling 30 s";
   await loadLive();
   await loadEvents();
   await listen<Snapshot>("snapshot", (e) => render(e.payload));
@@ -281,6 +356,10 @@ function lossDefs(): SeriesDef[] {
     { label: "Cloudflare", color: "--series-3", fmt: pct },
     { label: "Google", color: "--series-4", fmt: pct },
   ];
+}
+
+function dnsDefs(fmt: (v: number | null) => string): SeriesDef[] {
+  return DNS_ROLES.map((r) => ({ label: DNS_LABEL[r], color: DNS_COLOR[r], fmt }));
 }
 
 function trafficDefs(): SeriesDef[] {
